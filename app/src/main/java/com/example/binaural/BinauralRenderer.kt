@@ -26,6 +26,7 @@ data class BinauralRenderConfig(
   val objectSpreadScale: Float = 1.0f, // 0.5..2.0
   val crossfeedAmount: Float = 0.14f, // 0..1 gentle stereo crossfeed
   val bypassToStereo: Boolean = false,
+  val enableJocObjects: Boolean = true,
   val customSofa: CustomSofaDataset? = null,
 )
 

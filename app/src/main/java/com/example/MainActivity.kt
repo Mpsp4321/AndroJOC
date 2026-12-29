@@ -71,6 +71,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.openjoc.JocExtractionSummary
 import com.example.openjoc.SpatialTrack
 import com.example.ui.SpatialPlayerViewModel
 import com.example.ui.screens.BinauralScreen
@@ -312,6 +313,7 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
                 onSelectHrtf = vm::setHrtfProfile,
                 onSelectLayout = vm::setSpeakerLayout,
                 onImportSofa = launchSofaPicker,
+                onToggleJocObjects = vm::setJocObjectsEnabled,
                 onToggleSpatialScene = vm::setShowSpatialScene,
                 onToggleHeadTracking = vm::setHeadTrackingEnabled,
                 onRecenterHead = vm::recenterHeadPose,
@@ -335,7 +337,11 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
         onDismissRequest = { vm.inspectTrack(null) },
         containerColor = StudioSurface,
       ) {
-        TrackStreamDetailsSheet(track = track)
+        TrackStreamDetailsSheet(
+          track = track,
+          liveJocSummary = if (track.id == state.activeTrack.id) state.jocSummary else null,
+          jocEnabled = state.config.enableJocObjects,
+        )
       }
     }
   }
@@ -412,7 +418,11 @@ private fun MiniPlayerBar(
 }
 
 @Composable
-private fun TrackStreamDetailsSheet(track: SpatialTrack) {
+private fun TrackStreamDetailsSheet(
+  track: SpatialTrack,
+  liveJocSummary: JocExtractionSummary?,
+  jocEnabled: Boolean,
+) {
   val rep = track.analysisReport
   Column(
     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
@@ -427,6 +437,32 @@ private fun TrackStreamDetailsSheet(track: SpatialTrack) {
       DetailStat("LAYOUT", track.channelBadge, HeightViolet)
       DetailStat("RATE", "${track.sampleRateHz / 1000} kHz", MeterGreen)
       DetailStat("BITRATE", if (track.bitrateKbps > 0) "${track.bitrateKbps}k" else "VBR", ObjectAmber)
+    }
+
+    if (liveJocSummary != null && liveJocSummary.isEac3Stream) {
+      HorizontalDivider(color = StudioHairline)
+      Text(
+        text = "Live JOC Mode: ${if (jocEnabled) liveJocSummary.modeLabel else "5.1 Core Only (disabled)"}",
+        style = MaterialTheme.typography.labelMedium,
+        color = if (jocEnabled) ObjectAmber else StudioInkSecondary,
+      )
+      Text(
+        text = "Parsed: ${liveJocSummary.framesParsed} frames · EMDF: ${liveJocSummary.emdfPackets} · OAMD: ${liveJocSummary.oamdPackets} · JOC: ${liveJocSummary.jocPackets}",
+        style = MaterialTheme.typography.labelSmall,
+        color = AtmosCyan,
+      )
+      if (liveJocSummary.activeDynamicObjectCount > 0 || liveJocSummary.jocDeclaredObjects > 0) {
+        Text(
+          text = "Active OAMD objects: ${liveJocSummary.activeDynamicObjectCount} · JOC declared: ${liveJocSummary.jocDeclaredObjects}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MeterGreen,
+        )
+      }
+      Text(
+        text = "Pure-Kotlin EMDF/OAMD extraction + 7.1.4 height reconstruction runs atop FFmpeg's 5.1 core. Sample-exact JOC QMF matrix inversion requires dropping in a native libopenjoc.so.",
+        style = MaterialTheme.typography.bodySmall,
+        color = StudioInkMuted,
+      )
     }
 
     if (rep != null) {
@@ -446,7 +482,7 @@ private fun TrackStreamDetailsSheet(track: SpatialTrack) {
         style = MaterialTheme.typography.bodySmall,
         color = StudioInkMuted,
       )
-    } else {
+    } else if (liveJocSummary == null || !liveJocSummary.isEac3Stream) {
       Text(
         text = "Built-in OpenJOC 7.1.4 + dynamic object reference stream synthesized locally at 48 kHz.",
         style = MaterialTheme.typography.bodySmall,

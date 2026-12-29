@@ -22,6 +22,8 @@ import com.example.binaural.BinauralRenderConfig
 import com.example.binaural.BinauralRenderer
 import com.example.binaural.BinauralTelemetry
 import com.example.openjoc.DemoAtmosStreamGenerator
+import com.example.openjoc.Eac3JocObjectExtractor
+import com.example.openjoc.JocExtractionSummary
 import com.example.openjoc.SpatialTrack
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,30 +37,40 @@ import kotlinx.coroutines.launch
 /**
  * Dual-backend low-resource binaural audio player:
  * 1. Local files (`.m4a`, `.mp4`, `.ec3`, `.eac3`, `.ac3`, `.flac`, `.wav`, `.mp3`):
- *    Decoded in software via **Media3 ExoPlayer + Jellyfin FFmpeg decoder** (`EXTENSION_RENDERER_MODE_PREFER`)
- *    so E-AC-3 & E-AC-3 JOC Dolby Atmos tracks play even on phones WITHOUT a Dolby hardware codec!
- *    Decoded multichannel PCM flows directly through [BinauralAudioProcessor] into our OpenJOC HRTF renderer.
- * 2. Built-in 7.1.4 + dynamic JOC demo streams:
- *    Synthesized directly at 48 kHz and rendered via [AudioTrack] + [BinauralRenderer].
+ *    - **FFmpeg software decoder (`libffmpegJNI.so`)** decodes the 5.1/7.1 E-AC-3 backward-compatible core.
+ *    - **Companion [Eac3JocObjectExtractor]** reads raw E-AC-3 access units in parallel to extract
+ *      in-band **EMDF (`0x5838`) / OAMD (`payload_id=11`) / JOC (`payload_id=14`)** object metadata.
+ *    - **[BinauralAudioProcessor] + [com.example.binaural.JocObjectReconstructor]** combine the decoded
+ *      core PCM with time-aligned object coordinates to reconstruct the 7.1.4 height bed + steered
+ *      dynamic objects and binauralize them through [BinauralRenderer].
+ * 2. Built-in 7.1.4 + dynamic JOC demo streams: synthesized directly at 48 kHz.
  */
 @OptIn(UnstableApi::class)
 class BinauralAudioPlayer(
   private val context: Context,
   val renderer: BinauralRenderer = BinauralRenderer(sampleRateHz = SAMPLE_RATE),
   private val onTelemetry: (BinauralTelemetry) -> Unit,
+  private val onJocSummaryChanged: (JocExtractionSummary) -> Unit,
   private val onPositionChanged: (positionMs: Long, durationMs: Long) -> Unit,
   private val onPlaybackFinished: () -> Unit,
   private val onError: (String) -> Unit,
 ) {
   companion object {
     const val SAMPLE_RATE = 48000
-    const val FRAME_SAMPLES = 1024 // ~21.3 ms low-overhead block
+    const val FRAME_SAMPLES = 1024
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val dspScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val demoGenerator = DemoAtmosStreamGenerator(sampleRateHz = SAMPLE_RATE)
+
+  private val objectExtractor =
+    Eac3JocObjectExtractor(
+      context = context,
+      scope = dspScope,
+      onSummaryUpdated = onJocSummaryChanged,
+    )
 
   private val binauralProcessor = BinauralAudioProcessor(onTelemetry = onTelemetry)
 
@@ -77,6 +89,9 @@ class BinauralAudioPlayer(
   @Volatile
   private var pendingSeekMs: Long = -1L
 
+  @Volatile
+  private var lastKnownPtsUs: Long = 0L
+
   private var demoJob: Job? = null
   private var positionPollJob: Job? = null
   private var audioTrack: AudioTrack? = null
@@ -84,6 +99,11 @@ class BinauralAudioPlayer(
 
   private fun ensureExoPlayer(): ExoPlayer {
     exoPlayer?.let { return it }
+
+    binauralProcessor.attachMetadataExtractor(
+      extractor = objectExtractor,
+      ptsUsProvider = { lastKnownPtsUs },
+    )
 
     val renderersFactory =
       object : DefaultRenderersFactory(context) {
@@ -97,7 +117,6 @@ class BinauralAudioPlayer(
             .build()
         }
       }.apply {
-        // Prefer bundled FFmpeg software decoder so E-AC-3 / E-AC-3 JOC / AC-3 decode on ALL phones
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
       }
 
@@ -108,7 +127,7 @@ class BinauralAudioPlayer(
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build(),
-          /* handleAudioFocus = */ true,
+          true,
         )
         .build()
 
@@ -116,8 +135,10 @@ class BinauralAudioPlayer(
       object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
           if (playbackState == Player.STATE_READY) {
-            val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
-              ?: currentTrack?.durationMs ?: 1L
+            val dur =
+              player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
+                ?: currentTrack?.durationMs ?: 1L
+            lastKnownPtsUs = player.currentPosition.coerceAtLeast(0L) * 1000L
             onPositionChanged(player.currentPosition.coerceAtLeast(0L), dur)
           } else if (playbackState == Player.STATE_ENDED) {
             onPlaybackFinished()
@@ -148,10 +169,19 @@ class BinauralAudioPlayer(
   fun playTrack(track: SpatialTrack, startPositionMs: Long = 0L) {
     stop()
     currentTrack = track
+    lastKnownPtsUs = startPositionMs.coerceAtLeast(0L) * 1000L
     binauralProcessor.updateConfig(config)
     binauralProcessor.setTelemetryEnabled(telemetryEnabled)
 
     if (track.isDemo && track.demoProgram != null) {
+      onJocSummaryChanged(
+        JocExtractionSummary(
+          isEac3Stream = true,
+          activeDynamicObjectCount = 4,
+          jocDeclaredObjects = 4,
+          modeLabel = "7.1.4 + 4 Dyn Obj",
+        )
+      )
       startDemoPlayback(track, startPositionMs)
     } else if (track.uriString != null) {
       startExoPlayback(track, startPositionMs)
@@ -174,10 +204,12 @@ class BinauralAudioPlayer(
 
   fun seekTo(positionMs: Long) {
     val clamped = positionMs.coerceAtLeast(0L)
+    lastKnownPtsUs = clamped * 1000L
     if (currentTrack?.isDemo == true) {
       pendingSeekMs = clamped
       demoGenerator.seekToMs(clamped)
     } else {
+      objectExtractor.onSeek(clamped)
       mainHandler.post { exoPlayer?.seekTo(clamped) }
     }
   }
@@ -186,6 +218,7 @@ class BinauralAudioPlayer(
     isDemoPlaying = false
     demoJob?.cancel()
     demoJob = null
+    objectExtractor.stop()
     releaseAudioTrack()
     positionPollJob?.cancel()
     positionPollJob = null
@@ -207,6 +240,10 @@ class BinauralAudioPlayer(
 
   private fun startExoPlayback(track: SpatialTrack, startPositionMs: Long) {
     val uri = Uri.parse(track.uriString ?: return)
+    // Start companion raw E-AC-3 JOC EMDF/OAMD metadata reader
+    objectExtractor.start(uri)
+    if (startPositionMs > 0L) objectExtractor.onSeek(startPositionMs)
+
     mainHandler.post {
       try {
         val player = ensureExoPlayer()
@@ -232,12 +269,13 @@ class BinauralAudioPlayer(
           val player = exoPlayer
           if (player != null && player.isPlaying) {
             val pos = player.currentPosition.coerceAtLeast(0L)
+            lastKnownPtsUs = pos * 1000L
             val dur =
               player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
                 ?: currentTrack?.durationMs ?: 1L
             onPositionChanged(pos, dur)
           }
-          delay(if (telemetryEnabled) 150L else 350L)
+          delay(if (telemetryEnabled) 120L else 280L)
         }
       }
   }

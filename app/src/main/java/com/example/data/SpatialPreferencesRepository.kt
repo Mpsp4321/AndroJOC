@@ -37,6 +37,7 @@ class SpatialPreferencesRepository(private val context: Context) {
     val OBJECT_SPREAD = floatPreferencesKey("object_spread")
     val CROSSFEED = floatPreferencesKey("crossfeed")
     val BYPASS_STEREO = booleanPreferencesKey("bypass_stereo")
+    val ENABLE_JOC_OBJECTS = booleanPreferencesKey("enable_joc_objects")
     val SHOW_SPATIAL_SCENE = booleanPreferencesKey("show_spatial_scene")
     val FAVORITE_IDS = stringSetPreferencesKey("favorite_track_ids")
     val IMPORTED_TRACKS_JSON = stringPreferencesKey("imported_tracks_json")
@@ -61,6 +62,7 @@ class SpatialPreferencesRepository(private val context: Context) {
           objectSpreadScale = prefs[Keys.OBJECT_SPREAD] ?: 1.0f,
           crossfeedAmount = prefs[Keys.CROSSFEED] ?: 0.14f,
           bypassToStereo = prefs[Keys.BYPASS_STEREO] ?: false,
+          enableJocObjects = prefs[Keys.ENABLE_JOC_OBJECTS] ?: true,
         )
       PersistedAppPreferences(
         config = config,
@@ -79,6 +81,7 @@ class SpatialPreferencesRepository(private val context: Context) {
       prefs[Keys.OBJECT_SPREAD] = config.objectSpreadScale
       prefs[Keys.CROSSFEED] = config.crossfeedAmount
       prefs[Keys.BYPASS_STEREO] = config.bypassToStereo
+      prefs[Keys.ENABLE_JOC_OBJECTS] = config.enableJocObjects
     }
   }
 

@@ -9,22 +9,17 @@ import androidx.media3.common.util.UnstableApi
 import com.example.binaural.BinauralRenderConfig
 import com.example.binaural.BinauralRenderer
 import com.example.binaural.BinauralTelemetry
-import com.example.openjoc.AudioObjectMeta
-import com.example.openjoc.DecodedJocFrame
-import com.example.openjoc.EmdfPacketInfo
-import com.example.openjoc.OamdFrame
+import com.example.binaural.JocObjectReconstructor
+import com.example.openjoc.Eac3JocObjectExtractor
 import com.example.openjoc.SpeakerLayoutPreset
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.sqrt
 
 /**
- * Media3 [AudioProcessor] that intercepts decoded multichannel PCM (1ch–12ch, including
- * 5.1/7.1 E-AC-3 / E-AC-3 JOC output from Jellyfin's FFmpeg software decoder) and renders
- * it in real time through our OpenJOC-compatible HRTF [BinauralRenderer] for headphones.
- *
- * Always outputs standard 2-channel `ENCODING_PCM_16BIT` stereo for maximum hardware
- * compatibility across all Android devices.
+ * Media3 [AudioProcessor] that intercepts FFmpeg-decoded multichannel PCM (1ch–12ch,
+ * including 5.1 E-AC-3 / E-AC-3 JOC beds), combines it with time-synced in-band
+ * EMDF / OAMD / JOC metadata from [Eac3JocObjectExtractor] via [JocObjectReconstructor],
+ * and renders the resulting 7.1.4 bed + dynamic objects through [BinauralRenderer].
  */
 @OptIn(UnstableApi::class)
 class BinauralAudioProcessor(
@@ -38,7 +33,16 @@ class BinauralAudioProcessor(
   private var telemetryEnabled: Boolean = false
 
   @Volatile
+  private var objectExtractor: Eac3JocObjectExtractor? = null
+
+  @Volatile
+  private var playbackPtsUsProvider: () -> Long = { 0L }
+
+  @Volatile
   private var activeRenderer: BinauralRenderer = BinauralRenderer(sampleRateHz = 48000)
+
+  @Volatile
+  private var reconstructor: JocObjectReconstructor = JocObjectReconstructor(sampleRateHz = 48000)
 
   private var inputChannels: Int = 2
   private var inputEncoding: Int = C.ENCODING_PCM_16BIT
@@ -46,15 +50,9 @@ class BinauralAudioProcessor(
 
   private val blockSamples = 512
   private val bedBuffers = Array(12) { FloatArray(blockSamples) }
-  private val emptyObjs = emptyArray<FloatArray>()
   private val stereoFloatOut = FloatArray(blockSamples * 2)
   private var fillIndex = 0
   private var frameCounter = 0L
-
-  // Standard SMPTE / FFmpeg / AC-3 channel ordering for speaker layouts
-  private val fiveOnePositions = SpeakerLayoutPreset.SURROUND_5_1.speakers
-  private val sevenOnePositions = SpeakerLayoutPreset.SURROUND_7_1.speakers
-  private val stereoPositions = SpeakerLayoutPreset.STEREO_2_0.speakers
 
   fun updateConfig(newConfig: BinauralRenderConfig) {
     config = newConfig
@@ -64,8 +62,17 @@ class BinauralAudioProcessor(
     telemetryEnabled = enabled
   }
 
+  fun attachMetadataExtractor(
+    extractor: Eac3JocObjectExtractor?,
+    ptsUsProvider: () -> Long,
+  ) {
+    objectExtractor = extractor
+    playbackPtsUsProvider = ptsUsProvider
+  }
+
   fun resetRenderer() {
     activeRenderer.resetState()
+    reconstructor.reset()
     fillIndex = 0
     for (b in bedBuffers) b.fill(0f)
   }
@@ -81,14 +88,16 @@ class BinauralAudioProcessor(
 
     if (activeRenderer.sampleRateHz != inputSampleRate) {
       activeRenderer = BinauralRenderer(sampleRateHz = inputSampleRate)
+      reconstructor = JocObjectReconstructor(sampleRateHz = inputSampleRate)
     } else {
       activeRenderer.resetState()
+      reconstructor.reset()
     }
     fillIndex = 0
     frameCounter = 0L
     for (b in bedBuffers) b.fill(0f)
 
-    // Output 2-channel 16-bit PCM stereo (universally supported by Android AudioTrack)
+    // Output standard 2-channel 16-bit PCM stereo for universal Android AudioTrack support
     return AudioFormat(inputSampleRate, 2, C.ENCODING_PCM_16BIT)
   }
 
@@ -101,7 +110,6 @@ class BinauralAudioProcessor(
     val totalFrames = inputBuffer.remaining() / bytesPerInputFrame
     if (totalFrames <= 0) return
 
-    // Estimate max stereo output frames we may emit from this call (plus any buffered block)
     val maxBlocks = ((fillIndex + totalFrames) / blockSamples) + 1
     val outBuf = replaceOutputBuffer(maxBlocks * blockSamples * 2 * 2)
     outBuf.order(ByteOrder.nativeOrder())
@@ -130,7 +138,6 @@ class BinauralAudioProcessor(
       }
     }
 
-    // Consume any leftover trailing sub-frame bytes safely
     inputBuffer.position(inputBuffer.limit())
     outBuf.flip()
   }
@@ -152,6 +159,7 @@ class BinauralAudioProcessor(
     fillIndex = 0
     for (b in bedBuffers) b.fill(0f)
     activeRenderer.resetState()
+    reconstructor.reset()
   }
 
   override fun onReset() {
@@ -163,45 +171,40 @@ class BinauralAudioProcessor(
 
   private fun renderAndEmitBlock(outBuf: ByteBuffer, sampleCount: Int) {
     val activeConfig = config
-    val effectiveLayout = layoutForChannelCount(inputChannels, activeConfig.speakerLayout)
-    val effectiveCfg =
-      if (effectiveLayout != activeConfig.speakerLayout && inputChannels <= 8) {
-        activeConfig.copy(speakerLayout = effectiveLayout)
-      } else {
-        activeConfig
-      }
-
     val rich = telemetryEnabled
-    val metaList =
-      if (rich) buildChannelMeta(effectiveLayout, sampleCount)
-      else emptyList()
+    val currentPtsUs = playbackPtsUsProvider()
+    val timedOamd = objectExtractor?.lookupFrameForPts(currentPtsUs)
 
-    val frame =
-      DecodedJocFrame(
+    // Reconstruct 7.1.4 height bed + steered dynamic objects when enabled & multichannel core present
+    val shouldReconstruct = activeConfig.enableJocObjects && inputChannels >= 4 && !activeConfig.bypassToStereo
+    val decodedFrame =
+      reconstructor.reconstructFrame(
+        corePcm = bedBuffers,
+        coreChannels = inputChannels,
+        sampleCount = sampleCount,
         sampleRateHz = inputSampleRate,
-        frameSamples = sampleCount,
-        bedPcm = bedBuffers,
-        objectPcm = emptyObjs,
-        oamd =
-          OamdFrame(
-            bedChannelCount = inputChannels,
-            dynamicObjectCount = 0,
-            objects = metaList,
-          ),
-        emdf =
-          EmdfPacketInfo(
-            frameIndex = frameCounter++,
-            sampleRateHz = inputSampleRate,
-            channelModeLabel = "${inputChannels}ch → Binaural",
-            jocPayloadPresent = inputChannels >= 6,
-            oamdPayloadPresent = inputChannels >= 6,
-            jocObjectCount = 0,
-          ),
+        oamdFrame = timedOamd,
+        enableObjectReconstruction = shouldReconstruct,
+        computeRichMetadata = rich,
+        frameCounter = frameCounter++,
       )
+
+    // Match renderer layout to reconstructed 7.1.4 bed when JOC reconstruction is active
+    val effectiveLayout =
+      when {
+        shouldReconstruct && activeConfig.speakerLayout.speakers.size < 12 -> SpeakerLayoutPreset.ATMOS_7_1_4
+        !shouldReconstruct && inputChannels <= 2 -> SpeakerLayoutPreset.STEREO_2_0
+        !shouldReconstruct && inputChannels <= 6 -> SpeakerLayoutPreset.SURROUND_5_1
+        !shouldReconstruct && inputChannels <= 8 -> SpeakerLayoutPreset.SURROUND_7_1
+        else -> activeConfig.speakerLayout
+      }
+    val effectiveCfg =
+      if (effectiveLayout != activeConfig.speakerLayout) activeConfig.copy(speakerLayout = effectiveLayout)
+      else activeConfig
 
     val tel =
       activeRenderer.renderFrame(
-        frame = frame,
+        frame = decodedFrame,
         config = effectiveCfg,
         outInterleavedStereo = stereoFloatOut,
         computeRichTelemetry = rich,
@@ -215,42 +218,6 @@ class BinauralAudioProcessor(
 
     if (rich && frameCounter % 3L == 0L) {
       onTelemetry(tel)
-    }
-  }
-
-  private fun layoutForChannelCount(channels: Int, requested: SpeakerLayoutPreset): SpeakerLayoutPreset {
-    return when {
-      channels <= 2 -> SpeakerLayoutPreset.STEREO_2_0
-      channels <= 6 -> SpeakerLayoutPreset.SURROUND_5_1
-      channels <= 8 -> SpeakerLayoutPreset.SURROUND_7_1
-      else -> requested
-    }
-  }
-
-  private fun buildChannelMeta(layout: SpeakerLayoutPreset, sampleCount: Int): List<AudioObjectMeta> {
-    val speakers =
-      when (inputChannels) {
-        1, 2 -> stereoPositions
-        6 -> fiveOnePositions
-        8 -> sevenOnePositions
-        else -> layout.speakers
-      }
-    val count = minOf(inputChannels, speakers.size, bedBuffers.size)
-    return List(count) { idx ->
-      val sp = speakers[idx]
-      var sum = 0f
-      val arr = bedBuffers[idx]
-      for (i in 0 until sampleCount step 8) sum += arr[i] * arr[i]
-      val rms = sqrt(sum / (sampleCount / 8f).coerceAtLeast(1f)).coerceIn(0f, 1f)
-      AudioObjectMeta.fromSpherical(
-        id = 100 + idx,
-        label = sp.label,
-        azimuthDeg = sp.azimuthDeg,
-        elevationDeg = sp.elevationDeg,
-        isBedChannel = true,
-        isLfe = sp.isLfe,
-        activeRms = rms,
-      )
     }
   }
 }

@@ -20,6 +20,7 @@ import com.example.openjoc.Eac3JocBitstreamParser
 import com.example.openjoc.HeadPose
 import com.example.openjoc.HeadPoseSource
 import com.example.openjoc.HrtfProfile
+import com.example.openjoc.JocExtractionSummary
 import com.example.openjoc.OpenJocBackendMode
 import com.example.openjoc.OpenJocNativeBridge
 import com.example.openjoc.SpatialTrack
@@ -80,6 +81,7 @@ data class SpatialUiState(
   val librarySearchQuery: String = "",
   val config: BinauralRenderConfig = BinauralRenderConfig(),
   val telemetry: BinauralTelemetry = BinauralTelemetry(),
+  val jocSummary: JocExtractionSummary = JocExtractionSummary(),
   val headTrackingEnabled: Boolean = false,
   val isGyroscopeAvailable: Boolean = false,
   /** Secondary visualization feature — hidden by default for low resource usage. */
@@ -137,6 +139,7 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     BinauralAudioPlayer(
       context = application,
       onTelemetry = { tel -> _uiState.update { it.copy(telemetry = tel) } },
+      onJocSummaryChanged = { summary -> _uiState.update { it.copy(jocSummary = summary) } },
       onPositionChanged = { pos, dur ->
         _uiState.update { it.copy(positionMs = pos, durationMs = dur.coerceAtLeast(1L)) }
       },
@@ -191,6 +194,7 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
         positionMs = 0L,
         durationMs = track.durationMs.coerceAtLeast(1L),
         isPlaying = true,
+        jocSummary = JocExtractionSummary(),
       )
     }
     audioPlayer.playTrack(track, 0L)
@@ -329,6 +333,10 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
 
   fun toggleBypassStereo() {
     updateConfigAndSave { it.copy(bypassToStereo = !it.bypassToStereo) }
+  }
+
+  fun setJocObjectsEnabled(enabled: Boolean) {
+    updateConfigAndSave { it.copy(enableJocObjects = enabled) }
   }
 
   fun setHeadTrackingEnabled(enabled: Boolean) {

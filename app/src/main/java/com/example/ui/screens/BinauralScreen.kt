@@ -80,6 +80,7 @@ fun BinauralScreen(
   onSelectHrtf: (HrtfProfile) -> Unit,
   onSelectLayout: (SpeakerLayoutPreset) -> Unit,
   onImportSofa: () -> Unit,
+  onToggleJocObjects: (Boolean) -> Unit,
   onToggleSpatialScene: (Boolean) -> Unit,
   onToggleHeadTracking: (Boolean) -> Unit,
   onRecenterHead: () -> Unit,
@@ -207,6 +208,32 @@ fun BinauralScreen(
         border = BorderStroke(1.dp, StudioHairline),
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+              Text(
+                text = "Dynamic JOC Objects & Height",
+                style = MaterialTheme.typography.titleSmall,
+                color = StudioInk,
+              )
+              Text(
+                text =
+                  if (state.config.enableJocObjects) "Extracts EMDF/OAMD objects & 7.1.4 height from 5.1 E-AC-3 core"
+                  else "Plays decoded 5.1 core channels directly",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioInkMuted,
+              )
+            }
+            Switch(
+              checked = state.config.enableJocObjects,
+              onCheckedChange = onToggleJocObjects,
+              colors = SwitchDefaults.colors(checkedThumbColor = StudioSurface, checkedTrackColor = AtmosCyan),
+              modifier = Modifier.testTag("joc_objects_switch"),
+            )
+          }
           LabeledSlider(
             label = "Room Early Reflections",
             valueText = "${(state.config.roomAmbience * 100).toInt()}%",

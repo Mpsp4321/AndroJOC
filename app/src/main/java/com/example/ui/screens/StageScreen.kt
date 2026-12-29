@@ -342,12 +342,18 @@ fun StageScreen(
 
       // Concise Format / OpenJOC Telemetry Pills
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         FormatChip(text = state.activeTrack.formatBadge, color = AtmosCyan)
         FormatChip(text = state.activeTrack.channelBadge, color = HeightViolet)
+        if (state.jocSummary.isEac3Stream && !state.config.bypassToStereo) {
+          FormatChip(
+            text = if (state.config.enableJocObjects) state.jocSummary.modeLabel else "5.1 Core Only",
+            color = if (state.config.enableJocObjects) ObjectAmber else StudioInkMuted,
+          )
+        }
         FormatChip(
           text = "${state.activeTrack.sampleRateHz / 1000} kHz" +
             if (state.activeTrack.bitrateKbps > 0) " · ${state.activeTrack.bitrateKbps}k" else "",
