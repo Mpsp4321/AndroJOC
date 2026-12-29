@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">SpatialJOC</string>
+    <string name="nav_stage">Stage</string>
+    <string name="nav_binaural">Binaural</string>
+    <string name="nav_library">Library</string>
+    <string name="action_open_file">Open File</string>
+    <string name="action_import_sofa">Load SOFA</string>
+    <string name="action_recenter">Re-Center</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_next">Next Track</string>
+    <string name="action_previous">Previous Track</string>
+    <string name="action_run_selftest">Run Bitstream Self-Test</string>
+    <string name="mode_binaural">Binaural HRTF</string>
+    <string name="mode_stereo">Stereo Bypass</string>
+    <string name="empty_imported_title">No Local Files Imported</string>
+    <string name="empty_imported_hint">Pick an E-AC-3 JOC (.ec3, .eac3, .mp4, .m4a, .wav) file using the system file picker.</string>
+</resources>

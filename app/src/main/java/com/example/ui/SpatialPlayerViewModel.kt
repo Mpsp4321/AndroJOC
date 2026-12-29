@@ -1,0 +1,589 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.audio.BinauralAudioPlayer
+import com.example.binaural.BinauralRenderConfig
+import com.example.binaural.BinauralTelemetry
+import com.example.binaural.CustomSofaDataset
+import com.example.binaural.HeadTrackerSensorManager
+import com.example.binaural.HrtfDatabase
+import com.example.binaural.SofaHrtfParser
+import com.example.data.SpatialPreferencesRepository
+import com.example.openjoc.DemoAtmosStreamGenerator
+import com.example.openjoc.Eac3JocBitstreamParser
+import com.example.openjoc.HeadPose
+import com.example.openjoc.HeadPoseSource
+import com.example.openjoc.HrtfProfile
+import com.example.openjoc.OpenJocBackendMode
+import com.example.openjoc.OpenJocNativeBridge
+import com.example.openjoc.SpatialTrack
+import com.example.openjoc.SpeakerLayoutPreset
+import com.example.openjoc.StreamAnalysisReport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class DomeCameraMode(val label: String) {
+  TOP_DOWN("Top-Down"),
+  PERSPECTIVE("3D Dome"),
+  ELEVATION("Front El°"),
+}
+
+enum class RepeatMode {
+  OFF,
+  ALL,
+  ONE,
+}
+
+enum class LibraryFilter(val label: String) {
+  ALL("All"),
+  EAC3_JOC("E-AC-3 JOC"),
+  M4A_IMPORTED("Imported"),
+  FAVORITES("Favorites"),
+  DEMOS("Demos"),
+}
+
+data class HrtfProbeSnapshot(
+  val azimuthDeg: Float = 45f,
+  val elevationDeg: Float = 20f,
+  val itdMicros: Float = 382f,
+  val ildDb: Float = 5.4f,
+  val frequenciesHz: FloatArray = FloatArray(0),
+  val magLeftDb: FloatArray = FloatArray(0),
+  val magRightDb: FloatArray = FloatArray(0),
+)
+
+data class SpatialUiState(
+  val backendMode: OpenJocBackendMode = OpenJocNativeBridge.backendMode,
+  val demoTracks: List<SpatialTrack> = DemoAtmosStreamGenerator.builtInDemoTracks(),
+  val importedTracks: List<SpatialTrack> = emptyList(),
+  val favoriteTrackIds: Set<String> = emptySet(),
+  val activeTrack: SpatialTrack = DemoAtmosStreamGenerator.builtInDemoTracks().first(),
+  val isPlaying: Boolean = false,
+  val positionMs: Long = 0L,
+  val durationMs: Long = 180_000L,
+  val isShuffleEnabled: Boolean = false,
+  val repeatMode: RepeatMode = RepeatMode.ALL,
+  val libraryFilter: LibraryFilter = LibraryFilter.ALL,
+  val librarySearchQuery: String = "",
+  val config: BinauralRenderConfig = BinauralRenderConfig(),
+  val telemetry: BinauralTelemetry = BinauralTelemetry(),
+  val headTrackingEnabled: Boolean = false,
+  val isGyroscopeAvailable: Boolean = false,
+  /** Secondary visualization feature — hidden by default for low resource usage. */
+  val showSpatialScene: Boolean = false,
+  val domeCameraMode: DomeCameraMode = DomeCameraMode.PERSPECTIVE,
+  val hrtfProbe: HrtfProbeSnapshot = HrtfProbeSnapshot(),
+  val customSofa: CustomSofaDataset? = null,
+  val selfTestReport: StreamAnalysisReport? = null,
+  val inspectedTrack: SpatialTrack? = null,
+  val statusMessage: String? = null,
+) {
+  val allTracks: List<SpatialTrack>
+    get() = importedTracks + demoTracks
+
+  val filteredTracks: List<SpatialTrack>
+    get() {
+      val q = librarySearchQuery.trim()
+      return allTracks.filter { track ->
+        val matchesFilter =
+          when (libraryFilter) {
+            LibraryFilter.ALL -> true
+            LibraryFilter.EAC3_JOC ->
+              track.formatBadge.contains("JOC", ignoreCase = true) ||
+                track.analysisReport?.isEac3JocDetected == true
+            LibraryFilter.M4A_IMPORTED -> !track.isDemo
+            LibraryFilter.FAVORITES -> track.id in favoriteTrackIds
+            LibraryFilter.DEMOS -> track.isDemo
+          }
+        val matchesQuery =
+          q.isEmpty() ||
+            track.title.contains(q, ignoreCase = true) ||
+            track.artist.contains(q, ignoreCase = true) ||
+            track.formatBadge.contains(q, ignoreCase = true) ||
+            track.channelBadge.contains(q, ignoreCase = true)
+        matchesFilter && matchesQuery
+      }
+    }
+}
+
+class SpatialPlayerViewModel(application: Application) : AndroidViewModel(application) {
+  private val prefsRepo = SpatialPreferencesRepository(application)
+  private val hrtfDb = HrtfDatabase(sampleRateHz = BinauralAudioPlayer.SAMPLE_RATE, filterLength = 32)
+
+  private val _uiState = MutableStateFlow(SpatialUiState())
+  val uiState: StateFlow<SpatialUiState> = _uiState.asStateFlow()
+
+  private val headTracker =
+    HeadTrackerSensorManager(application) { pose ->
+      if (_uiState.value.headTrackingEnabled) {
+        applyHeadPose(pose)
+      }
+    }
+
+  private val audioPlayer =
+    BinauralAudioPlayer(
+      context = application,
+      onTelemetry = { tel -> _uiState.update { it.copy(telemetry = tel) } },
+      onPositionChanged = { pos, dur ->
+        _uiState.update { it.copy(positionMs = pos, durationMs = dur.coerceAtLeast(1L)) }
+      },
+      onPlaybackFinished = { handleTrackEnded() },
+      onError = { msg -> _uiState.update { it.copy(isPlaying = false, statusMessage = msg) } },
+    )
+
+  init {
+    audioPlayer.setTelemetryEnabled(false)
+    _uiState.update {
+      it.copy(
+        isGyroscopeAvailable = headTracker.isHardwareAvailable,
+        hrtfProbe = computeProbe(it.config.hrtfProfile, 45f, 20f, null),
+      )
+    }
+
+    viewModelScope.launch {
+      val saved = prefsRepo.preferencesFlow.first()
+      audioPlayer.updateConfig(saved.config)
+      audioPlayer.setTelemetryEnabled(saved.showSpatialScene)
+      val initialTrack = saved.importedTracks.firstOrNull() ?: _uiState.value.activeTrack
+      _uiState.update {
+        it.copy(
+          config = saved.config,
+          importedTracks = saved.importedTracks,
+          favoriteTrackIds = saved.favoriteTrackIds,
+          showSpatialScene = saved.showSpatialScene,
+          activeTrack = initialTrack,
+          durationMs = initialTrack.durationMs.coerceAtLeast(1L),
+          hrtfProbe = computeProbe(saved.config.hrtfProfile, it.hrtfProbe.azimuthDeg, it.hrtfProbe.elevationDeg, it.customSofa),
+        )
+      }
+    }
+  }
+
+  fun togglePlayPause() {
+    val state = _uiState.value
+    if (state.isPlaying) {
+      audioPlayer.pause()
+      _uiState.update { it.copy(isPlaying = false) }
+    } else {
+      val pos = if (state.positionMs >= state.durationMs - 200L) 0L else state.positionMs
+      audioPlayer.playTrack(state.activeTrack, pos)
+      _uiState.update { it.copy(isPlaying = true) }
+    }
+  }
+
+  fun selectAndPlayTrack(track: SpatialTrack) {
+    _uiState.update {
+      it.copy(
+        activeTrack = track,
+        positionMs = 0L,
+        durationMs = track.durationMs.coerceAtLeast(1L),
+        isPlaying = true,
+      )
+    }
+    audioPlayer.playTrack(track, 0L)
+  }
+
+  fun playAllFiltered() {
+    val list = _uiState.value.filteredTracks
+    if (list.isEmpty()) return
+    selectAndPlayTrack(list.first())
+  }
+
+  fun shufflePlayAll() {
+    val list = _uiState.value.filteredTracks
+    if (list.isEmpty()) return
+    _uiState.update { it.copy(isShuffleEnabled = true) }
+    selectAndPlayTrack(list.random())
+  }
+
+  fun nextTrack() {
+    val all = _uiState.value.filteredTracks.ifEmpty { _uiState.value.allTracks }
+    if (all.isEmpty()) return
+    val next =
+      if (_uiState.value.isShuffleEnabled && all.size > 1) {
+        all.filterNot { it.id == _uiState.value.activeTrack.id }.random()
+      } else {
+        val idx = all.indexOfFirst { it.id == _uiState.value.activeTrack.id }
+        all[(idx + 1) % all.size]
+      }
+    selectAndPlayTrack(next)
+  }
+
+  fun previousTrack() {
+    if (_uiState.value.positionMs > 4000L) {
+      seekTo(0L)
+      return
+    }
+    val all = _uiState.value.filteredTracks.ifEmpty { _uiState.value.allTracks }
+    if (all.isEmpty()) return
+    val idx = all.indexOfFirst { it.id == _uiState.value.activeTrack.id }
+    val prev = all[(idx - 1 + all.size) % all.size]
+    selectAndPlayTrack(prev)
+  }
+
+  private fun handleTrackEnded() {
+    when (_uiState.value.repeatMode) {
+      RepeatMode.ONE -> selectAndPlayTrack(_uiState.value.activeTrack)
+      RepeatMode.ALL -> nextTrack()
+      RepeatMode.OFF -> {
+        val all = _uiState.value.filteredTracks.ifEmpty { _uiState.value.allTracks }
+        val idx = all.indexOfFirst { it.id == _uiState.value.activeTrack.id }
+        if (idx >= 0 && idx < all.lastIndex) {
+          selectAndPlayTrack(all[idx + 1])
+        } else {
+          audioPlayer.pause()
+          _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
+        }
+      }
+    }
+  }
+
+  fun toggleShuffle() {
+    _uiState.update { it.copy(isShuffleEnabled = !it.isShuffleEnabled) }
+  }
+
+  fun cycleRepeatMode() {
+    _uiState.update {
+      val next =
+        when (it.repeatMode) {
+          RepeatMode.OFF -> RepeatMode.ALL
+          RepeatMode.ALL -> RepeatMode.ONE
+          RepeatMode.ONE -> RepeatMode.OFF
+        }
+      it.copy(repeatMode = next)
+    }
+  }
+
+  fun toggleFavorite(trackId: String) {
+    val updated =
+      _uiState.value.favoriteTrackIds.toMutableSet().apply {
+        if (!add(trackId)) remove(trackId)
+      }
+    _uiState.update { it.copy(favoriteTrackIds = updated) }
+    viewModelScope.launch { prefsRepo.saveFavoriteIds(updated) }
+  }
+
+  fun setLibraryFilter(filter: LibraryFilter) {
+    _uiState.update { it.copy(libraryFilter = filter) }
+  }
+
+  fun setLibrarySearchQuery(query: String) {
+    _uiState.update { it.copy(librarySearchQuery = query) }
+  }
+
+  fun setShowSpatialScene(show: Boolean) {
+    audioPlayer.setTelemetryEnabled(show)
+    _uiState.update { it.copy(showSpatialScene = show) }
+    viewModelScope.launch { prefsRepo.saveShowSpatialScene(show) }
+  }
+
+  fun inspectTrack(track: SpatialTrack?) {
+    _uiState.update { it.copy(inspectedTrack = track) }
+  }
+
+  fun seekTo(positionMs: Long) {
+    _uiState.update { it.copy(positionMs = positionMs.coerceIn(0L, it.durationMs)) }
+    audioPlayer.seekTo(positionMs)
+  }
+
+  fun setDomeCameraMode(mode: DomeCameraMode) {
+    _uiState.update { it.copy(domeCameraMode = mode) }
+  }
+
+  fun setHrtfProfile(profile: HrtfProfile) {
+    updateConfigAndSave { it.copy(hrtfProfile = profile) }
+  }
+
+  fun setSpeakerLayout(layout: SpeakerLayoutPreset) {
+    updateConfigAndSave { it.copy(speakerLayout = layout) }
+  }
+
+  fun setRoomAmbience(value: Float) {
+    updateConfigAndSave { it.copy(roomAmbience = value.coerceIn(0f, 1f)) }
+  }
+
+  fun setLfeLevelDb(value: Float) {
+    updateConfigAndSave { it.copy(lfeLevelDb = value.coerceIn(-12f, 6f)) }
+  }
+
+  fun setObjectSpread(value: Float) {
+    updateConfigAndSave { it.copy(objectSpreadScale = value.coerceIn(0.5f, 2.0f)) }
+  }
+
+  fun setCrossfeed(value: Float) {
+    updateConfigAndSave { it.copy(crossfeedAmount = value.coerceIn(0f, 1f)) }
+  }
+
+  fun toggleBypassStereo() {
+    updateConfigAndSave { it.copy(bypassToStereo = !it.bypassToStereo) }
+  }
+
+  fun setHeadTrackingEnabled(enabled: Boolean) {
+    if (enabled && !headTracker.isHardwareAvailable) {
+      _uiState.update {
+        it.copy(
+          headTrackingEnabled = false,
+          statusMessage = "No 3DoF gyroscope detected on this device; manual Yaw/Pitch controls are active.",
+        )
+      }
+      return
+    }
+    _uiState.update { it.copy(headTrackingEnabled = enabled) }
+    if (enabled) headTracker.start() else headTracker.stop()
+  }
+
+  fun recenterHeadPose() {
+    if (_uiState.value.headTrackingEnabled) {
+      headTracker.recenter()
+    } else {
+      applyHeadPose(HeadPose(0f, 0f, 0f, HeadPoseSource.LOCKED))
+    }
+  }
+
+  fun setManualHeadPose(yawDeg: Float, pitchDeg: Float, rollDeg: Float = _uiState.value.config.headPose.rollDeg) {
+    if (_uiState.value.headTrackingEnabled) {
+      headTracker.stop()
+      _uiState.update { it.copy(headTrackingEnabled = false) }
+    }
+    applyHeadPose(
+      HeadPose(
+        yawDeg = yawDeg.coerceIn(-180f, 180f),
+        pitchDeg = pitchDeg.coerceIn(-65f, 65f),
+        rollDeg = rollDeg.coerceIn(-45f, 45f),
+        source = HeadPoseSource.MANUAL,
+      )
+    )
+  }
+
+  fun updateHrtfProbe(azimuthDeg: Float, elevationDeg: Float) {
+    val state = _uiState.value
+    _uiState.update {
+      it.copy(hrtfProbe = computeProbe(state.config.hrtfProfile, azimuthDeg, elevationDeg, state.customSofa))
+    }
+  }
+
+  fun runBitstreamSelfTest() {
+    viewModelScope.launch(Dispatchers.Default) {
+      val report = Eac3JocBitstreamParser.runBitstreamSelfTest()
+      _uiState.update {
+        it.copy(
+          selfTestReport = report,
+          statusMessage = "Verified ${report.syncFramesScanned} E-AC-3 JOC frames (${report.emdfPacketsFound} EMDF packets).",
+        )
+      }
+    }
+  }
+
+  fun importAudioDocuments(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    viewModelScope.launch {
+      val ctx = getApplication<Application>()
+      val addedTracks =
+        withContext(Dispatchers.IO) {
+          uris.map { uri ->
+            runCatching {
+              ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val name = queryFileName(uri) ?: "Imported Audio"
+            val size = queryFileSize(uri)
+            val sampleBytes = readHeaderSample(uri, maxBytes = 256 * 1024)
+            val analysis =
+              Eac3JocBitstreamParser.analyze(
+                fileName = name,
+                bytes = sampleBytes,
+                totalFileSizeBytes = if (size > 0) size else sampleBytes.size.toLong(),
+              )
+            val (metaTitle, metaArtist, metaDurationMs) = queryMediaMetadata(uri)
+            val ext = name.substringAfterLast('.', "M4A").uppercase()
+            val badge =
+              when {
+                analysis.isEac3JocDetected -> "E-AC-3 JOC"
+                analysis.containerFormat.contains("MP4", ignoreCase = true) -> ext
+                else -> analysis.containerFormat.take(10)
+              }
+            val resolvedDuration =
+              when {
+                metaDurationMs > 0L -> metaDurationMs
+                analysis.durationMs > 0L -> analysis.durationMs
+                else -> 180_000L
+              }
+            SpatialTrack(
+              id = "local_${UUID.randomUUID()}",
+              title = metaTitle ?: name.substringBeforeLast('.'),
+              artist = metaArtist ?: analysis.codecDetected,
+              formatBadge = badge,
+              channelBadge = analysis.channelConfigLabel,
+              durationMs = resolvedDuration,
+              sampleRateHz = analysis.sampleRateHz,
+              bitrateKbps = analysis.bitrateKbps,
+              isDemo = false,
+              uriString = uri.toString(),
+              analysisReport = analysis,
+            )
+          }
+        }
+
+      val existing = _uiState.value.importedTracks
+      val newUris = addedTracks.mapNotNull { it.uriString }.toSet()
+      val merged = addedTracks + existing.filterNot { it.uriString in newUris }
+      _uiState.update {
+        it.copy(
+          importedTracks = merged,
+          statusMessage =
+            if (addedTracks.size == 1) "Added \"${addedTracks.first().title}\" (${addedTracks.first().formatBadge})"
+            else "Added ${addedTracks.size} files to your library",
+        )
+      }
+      prefsRepo.saveImportedTracks(merged)
+    }
+  }
+
+  fun importSofaFile(uri: Uri) {
+    viewModelScope.launch {
+      val result =
+        withContext(Dispatchers.IO) {
+          val name = queryFileName(uri) ?: "custom.sofa"
+          val bytes = readHeaderSample(uri, maxBytes = 512 * 1024)
+          SofaHrtfParser.parse(name, bytes)
+        }
+      result
+        .onSuccess { dataset ->
+          _uiState.update {
+            val newCfg = it.config.copy(hrtfProfile = HrtfProfile.CUSTOM_SOFA, customSofa = dataset)
+            audioPlayer.updateConfig(newCfg)
+            it.copy(
+              config = newCfg,
+              customSofa = dataset,
+              hrtfProbe = computeProbe(HrtfProfile.CUSTOM_SOFA, it.hrtfProbe.azimuthDeg, it.hrtfProbe.elevationDeg, dataset),
+              statusMessage = dataset.summary,
+            )
+          }
+          prefsRepo.saveConfig(_uiState.value.config)
+        }
+        .onFailure { err ->
+          _uiState.update { it.copy(statusMessage = err.message ?: "Could not load SOFA/HRIR dataset.") }
+        }
+    }
+  }
+
+  fun removeImportedTrack(trackId: String) {
+    val updated = _uiState.value.importedTracks.filterNot { it.id == trackId }
+    val updatedFavs = _uiState.value.favoriteTrackIds - trackId
+    _uiState.update { state ->
+      val nextActive =
+        if (state.activeTrack.id == trackId) (updated.firstOrNull() ?: state.demoTracks.first())
+        else state.activeTrack
+      if (state.activeTrack.id == trackId && state.isPlaying) {
+        audioPlayer.playTrack(nextActive, 0L)
+      }
+      state.copy(importedTracks = updated, favoriteTrackIds = updatedFavs, activeTrack = nextActive)
+    }
+    viewModelScope.launch {
+      prefsRepo.saveImportedTracks(updated)
+      prefsRepo.saveFavoriteIds(updatedFavs)
+    }
+  }
+
+  fun dismissStatusMessage() {
+    _uiState.update { it.copy(statusMessage = null) }
+  }
+
+  private fun applyHeadPose(pose: HeadPose) {
+    val updated = _uiState.value.config.copy(headPose = pose)
+    audioPlayer.updateConfig(updated)
+    _uiState.update { it.copy(config = updated) }
+  }
+
+  private fun updateConfigAndSave(transform: (BinauralRenderConfig) -> BinauralRenderConfig) {
+    val next = transform(_uiState.value.config)
+    audioPlayer.updateConfig(next)
+    _uiState.update {
+      it.copy(
+        config = next,
+        hrtfProbe = computeProbe(next.hrtfProfile, it.hrtfProbe.azimuthDeg, it.hrtfProbe.elevationDeg, it.customSofa),
+      )
+    }
+    viewModelScope.launch { prefsRepo.saveConfig(next) }
+  }
+
+  private fun computeProbe(
+    profile: HrtfProfile,
+    az: Float,
+    el: Float,
+    customSofa: CustomSofaDataset?,
+  ): HrtfProbeSnapshot {
+    val pair = hrtfDb.evaluate(profile, az, el, customSofa)
+    val (curveL, curveR) = hrtfDb.evaluateMagnitudeCurveDb(profile, az, el, customSofa)
+    return HrtfProbeSnapshot(
+      azimuthDeg = az,
+      elevationDeg = el,
+      itdMicros = pair.itdMicros,
+      ildDb = pair.ildDb,
+      frequenciesHz = hrtfDb.getPlotFrequencies(),
+      magLeftDb = curveL,
+      magRightDb = curveR,
+    )
+  }
+
+  private fun queryFileName(uri: Uri): String? {
+    val cr = getApplication<Application>().contentResolver
+    return cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+      if (c.moveToFirst()) c.getString(0) else null
+    }
+  }
+
+  private fun queryMediaMetadata(uri: Uri): Triple<String?, String?, Long> {
+    val retriever = MediaMetadataRetriever()
+    return try {
+      retriever.setDataSource(getApplication<Application>(), uri)
+      val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+      val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+      val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+      Triple(title, artist, dur)
+    } catch (_: Exception) {
+      Triple(null, null, 0L)
+    } finally {
+      runCatching { retriever.release() }
+    }
+  }
+
+  private fun queryFileSize(uri: Uri): Long {
+    val cr = getApplication<Application>().contentResolver
+    return cr.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+      if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+    } ?: 0L
+  }
+
+  private fun readHeaderSample(uri: Uri, maxBytes: Int): ByteArray {
+    val cr = getApplication<Application>().contentResolver
+    return cr.openInputStream(uri)?.use { stream ->
+      val out = ByteArray(maxBytes)
+      var total = 0
+      while (total < maxBytes) {
+        val read = stream.read(out, total, maxBytes - total)
+        if (read <= 0) break
+        total += read
+      }
+      if (total == maxBytes) out else out.copyOf(total)
+    } ?: ByteArray(0)
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    headTracker.stop()
+    audioPlayer.release()
+  }
+}

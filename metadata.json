@@ -1,0 +1,6 @@
+{
+  "name": "SpatialJOC",
+  "description": "E-AC-3 JOC Dolby Atmos decoder and 3D HRTF binaural music player built on the OpenJOC architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
