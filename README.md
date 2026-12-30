@@ -102,3 +102,43 @@ app/src/main/java/com/example/
     ├── screens/                            # Biblioteca, Reproductor y Ajustes de Audio
     └── theme/                              # Paleta oscura y tipografía Material 3
 ```
+
+---
+
+## Software de terceros, referencias y estándares
+
+Este proyecto integra o toma como referencia las siguientes bibliotecas, proyectos de código abierto y especificaciones técnicas:
+
+### Decodificación espacial y multimedia
+- **[OpenJOC](https://github.com/chyinan/OpenJOC)** (`Apache-2.0`) — Decodificador y renderizador espacial *clean-room* de E-AC-3 JOC escrito por `chyinan`. Referencia conceptual para la arquitectura de extracción EMDF/OAMD/JOC, reconstrucción de objetos, perfiles binaurales `KU100`/`KEMAR`, importación SOFA y seguimiento 3DoF.
+- **[Jellyfin AndroidX Media — `media3-ffmpeg-decoder`](https://github.com/jellyfin/jellyfin-androidx-media)** (`1.9.0+1`, repositorio bajo `GPL-3.0`; wrapper JNI de AndroidX Media3 bajo `Apache-2.0`) — Extensión de Media3 que habilita la decodificación por software de audio (incluyendo núcleo E-AC-3 / AC-3 / FLAC / ALAC / Opus / Vorbis / AAC / MP3) en dispositivos sin códecs integrados.
+- **[FFmpeg](https://ffmpeg.org/)** (`LGPL-2.1+` en la compilación sin componentes GPL opcionales incluida por `media3-ffmpeg-decoder`) — Motor nativo subyacente (`libffmpegJNI.so`) encargado de la decodificación PCM multicanal por software.
+- **[AndroidX Media3 / ExoPlayer](https://github.com/androidx/media)** (`1.9.0`, `Apache-2.0`) — Motor de reproducción, extractores de contenedores (MP4/M4A, flujos crudos), gestión de `WAKE_LOCK` y pipeline `AudioProcessor`.
+
+### Bibliotecas Android, UI y datos
+- **[Jetpack Compose & Material 3](https://developer.android.com/compose)** (`BOM 2026.06.01`, `Apache-2.0`) — Interfaz declarativa y sistema de diseño Material Design 3.
+- **[AndroidX Core KTX, Activity Compose, Lifecycle & Navigation Compose](https://developer.android.com/jetpack)** (`Apache-2.0`) — Integración con el ciclo de vida, permisos y navegación (`core-ktx 1.18.0`, `activity-compose 1.10.1`, `lifecycle 2.8.7`, `navigation-compose 2.8.9`).
+- **[Jetpack DataStore Preferences](https://developer.android.com/topic/libraries/architecture/datastore)** (`1.1.7`, `Apache-2.0`) — Persistencia local de biblioteca, favoritos, playlists y configuración HRTF.
+- **[Coil Compose](https://github.com/coil-kt/coil)** (`2.7.0`, `Apache-2.0`) — Carga y caché eficiente de portadas de álbumes en Compose.
+- **[Kotlin Coroutines](https://github.com/Kotlin/kotlinx.coroutines)** (`1.10.2`, `Apache-2.0`) — Concurrencia asíncrona para escaneo, extracción OAMD y reproducción.
+
+### Pruebas
+- **[JUnit 4](https://junit.org/junit4/)** (`4.13.2`, `EPL-1.0`) — Pruebas unitarias del parser E-AC-3 JOC, reconstrucción de objetos y DSP HRTF.
+- **[Robolectric](https://robolectric.org/)** (`4.16.1`, `MIT`) — Ejecución de pruebas de componentes Android en JVM.
+- **[AndroidX Test & Espresso](https://developer.android.com/training/testing)** (`Apache-2.0`) y **[kotlinx-coroutines-test](https://github.com/Kotlin/kotlinx.coroutines)** (`1.10.2`, `Apache-2.0`).
+
+### Estándares y referencias acústicas
+- **ETSI TS 102 366** — Especificación de *Digital Audio Compression (AC-3, Enhanced AC-3)* y contenedores de metadatos EMDF.
+- **ETSI TS 103 420** — Especificación de transporte compatible hacia atrás de audio basado en objetos mediante **E-AC-3 JOC** (OAMD / JOC).
+- **SADIE II (University of York)** — Referencia para los perfiles analíticos HRTF `D1 (KU100)` y `D2 (KEMAR)` utilizados en la síntesis binaural.
+- **AES69-2015 (SOFA)** — Referencia para la importación personalizada de conjuntos HRIR/SOFA en formato CSV.
+- **Modelo ITD esférico de Woodworth** — Cálculo físico de retardo interaural dependiente de azimut y elevación.
+
+---
+
+## Aviso de afiliación y marcas
+
+*SpatialJOC* es un proyecto independiente y **no está afiliado, patrocinado ni respaldado por Dolby Laboratories**. *Dolby*, *Dolby Atmos* y *Dolby Digital Plus* son marcas registradas de sus respectivos propietarios. Las referencias a E-AC-3 JOC se utilizan únicamente para describir compatibilidad técnica de reproducción y análisis de metadatos en estándares públicos (ETSI TS 102 366 / TS 103 420).
+
+Las licencias completas de cada dependencia (`Apache-2.0`, `GPL-3.0`, `LGPL-2.1+`, `MIT`, `EPL-1.0`) deben respetarse en cualquier distribución binaria o de código fuente del proyecto.
+
