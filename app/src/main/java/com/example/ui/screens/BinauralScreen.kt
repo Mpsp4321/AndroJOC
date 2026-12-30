@@ -23,16 +23,18 @@ import androidx.compose.material.icons.outlined.Biotech
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -49,11 +51,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.openjoc.DialnormMode
 import com.example.openjoc.HrtfProfile
+import com.example.openjoc.OpenJocOutputMode
 import com.example.openjoc.SpeakerLayoutPreset
 import com.example.ui.SpatialUiState
 import com.example.ui.components.HrtfFrequencyResponseChart
@@ -77,9 +83,13 @@ import com.example.ui.theme.StudioSurfaceHigh
 @Composable
 fun BinauralScreen(
   state: SpatialUiState,
+  onSelectOutputMode: (OpenJocOutputMode) -> Unit,
   onSelectHrtf: (HrtfProfile) -> Unit,
   onSelectLayout: (SpeakerLayoutPreset) -> Unit,
   onImportSofa: () -> Unit,
+  onSelectDialnormMode: (DialnormMode) -> Unit,
+  onOutputGainChange: (Float) -> Unit,
+  onResetOutputGain: () -> Unit,
   onToggleJocObjects: (Boolean) -> Unit,
   onToggleSpatialScene: (Boolean) -> Unit,
   onToggleHeadTracking: (Boolean) -> Unit,
@@ -96,6 +106,11 @@ fun BinauralScreen(
   val scrollState = rememberScrollState()
   var showAdvancedCurve by remember { mutableStateOf(false) }
 
+  val currentOutputMode =
+    if (state.config.bypassToStereo) OpenJocOutputMode.STEREO_SPEAKERS
+    else OpenJocOutputMode.BINAURAL_HEADPHONES
+  val isBinauralEnabled = currentOutputMode == OpenJocOutputMode.BINAURAL_HEADPHONES
+
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Column(
       modifier =
@@ -108,93 +123,219 @@ fun BinauralScreen(
     ) {
       Column(modifier = Modifier.padding(top = 8.dp)) {
         Text(
-          text = "Audio & Binaural",
+          text = "Audio y OpenJOC",
           style = MaterialTheme.typography.headlineSmall,
           color = StudioInk,
         )
         Text(
-          text = "OpenJOC HRTF Renderer · 48 kHz Power-Saving DSP",
+          text = "Configuración OpenJOC · Motor HRTF 48 kHz de bajo consumo",
           style = MaterialTheme.typography.bodySmall,
           color = StudioInkMuted,
         )
       }
 
-      // HRTF Profile Selection
-      SectionHeader(icon = Icons.Rounded.Headphones, title = "HRTF Profile")
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        HrtfProfile.entries.forEach { profile ->
-          val selected = state.config.hrtfProfile == profile
-          Surface(
-            onClick = { onSelectHrtf(profile) },
-            shape = RoundedCornerShape(16.dp),
-            color = if (selected) AtmosCyanContainer.copy(alpha = 0.72f) else StudioSurface,
-            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) AtmosCyan else StudioHairline),
-            modifier = Modifier.fillMaxWidth().testTag("hrtf_profile_${profile.name.lowercase()}"),
-          ) {
+      // 1. Output (matches LAV Audio Decoder -> OpenJOC -> Output)
+      SectionHeader(icon = Icons.Rounded.SpeakerGroup, title = "Salida")
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = StudioSurface,
+        border = BorderStroke(1.dp, StudioHairline),
+      ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          OpenJocDropdownRow(
+            label = "Salida OpenJOC",
+            selectedText = currentOutputMode.displayName,
+            options = OpenJocOutputMode.entries,
+            optionLabel = { it.displayName },
+            enabled = true,
+            testTag = "openjoc_output_dropdown",
+            onSelect = onSelectOutputMode,
+          )
+          Text(
+            text =
+              "Altavoces: elige la mezcla estéreo para tu sistema. Auriculares: elige Binaural para renderizado espacial HRTF.\n" +
+                "Ambos modos entregan PCM de 2 canales con semántica de renderizado distinta.",
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioInkMuted,
+          )
+        }
+      }
+
+      // 2. Binaural (Headphones) (matches LAV Audio Decoder -> OpenJOC -> Binaural (Headphones))
+      SectionHeader(icon = Icons.Rounded.Headphones, title = "Binaural (Auriculares)")
+      Surface(
+        modifier = Modifier.fillMaxWidth().alpha(if (isBinauralEnabled) 1f else 0.48f),
+        shape = RoundedCornerShape(20.dp),
+        color = StudioSurface,
+        border = BorderStroke(1.dp, StudioHairline),
+      ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          OpenJocDropdownRow(
+            label = "Diseño virtual",
+            selectedText =
+              if (state.config.speakerLayout == SpeakerLayoutPreset.ATMOS_7_1_4) "7.1.4 Atmos (Predeterminado)"
+              else state.config.speakerLayout.displayName,
+            options = SpeakerLayoutPreset.entries,
+            optionLabel = {
+              if (it == SpeakerLayoutPreset.ATMOS_7_1_4) "7.1.4 Atmos (Predeterminado)"
+              else it.displayName
+            },
+            enabled = isBinauralEnabled,
+            testTag = "virtual_layout_dropdown",
+            onSelect = onSelectLayout,
+          )
+
+          OpenJocDropdownRow(
+            label = "HRTF",
+            selectedText = hrtfDropdownLabel(state.config.hrtfProfile),
+            options = HrtfProfile.entries,
+            optionLabel = ::hrtfDropdownLabel,
+            enabled = isBinauralEnabled,
+            testTag = "hrtf_profile_dropdown",
+            onSelect = onSelectHrtf,
+          )
+
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Archivo SOFA",
+              style = MaterialTheme.typography.bodySmall,
+              color = StudioInkSecondary,
+            )
             Row(
-              modifier = Modifier.fillMaxWidth().padding(14.dp),
+              modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                  text = profile.displayName,
-                  style = MaterialTheme.typography.titleSmall,
-                  color = if (selected) AtmosCyan else StudioInk,
-                )
-                Text(
-                  text =
-                    if (profile == HrtfProfile.CUSTOM_SOFA && state.customSofa != null) {
-                      "${state.customSofa.fileName} · ${state.customSofa.formatLabel}"
-                    } else {
-                      profile.subtitle
-                    },
-                  style = MaterialTheme.typography.bodySmall,
-                  color = StudioInkSecondary,
-                )
+              Surface(
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = StudioSurfaceHigh.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, StudioHairline),
+              ) {
+                Box(
+                  modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                  contentAlignment = Alignment.CenterStart,
+                ) {
+                  Text(
+                    text = state.customSofa?.fileName ?: "Ningún archivo .SOFA / CSV cargado",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.customSofa != null) AtmosCyan else StudioInkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
               }
-              if (selected) {
-                Icon(
-                  imageVector = Icons.Rounded.CheckCircle,
-                  contentDescription = "Selected HRTF profile",
-                  tint = AtmosCyan,
-                  modifier = Modifier.size(22.dp),
-                )
+              OutlinedButton(
+                onClick = onImportSofa,
+                enabled = isBinauralEnabled,
+                border = BorderStroke(1.dp, if (isBinauralEnabled) AtmosCyan.copy(alpha = 0.65f) else StudioHairline),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AtmosCyan),
+                modifier = Modifier.height(48.dp).testTag("import_sofa_button"),
+              ) {
+                Icon(imageVector = Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Examinar…")
               }
             }
           }
         }
-
-        OutlinedButton(
-          onClick = onImportSofa,
-          border = BorderStroke(1.dp, AtmosCyan.copy(alpha = 0.65f)),
-          colors = ButtonDefaults.outlinedButtonColors(contentColor = AtmosCyan),
-          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("import_sofa_button"),
-        ) {
-          Icon(imageVector = Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(8.dp))
-          Text("Import Custom .SOFA / CSV HRIR")
-        }
       }
 
-      // Virtual Speaker Layout Selector
-      SectionHeader(icon = Icons.Rounded.SpeakerGroup, title = "Virtual Speaker Bed")
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      // 3. Program Level (matches LAV Audio Decoder -> OpenJOC -> Program Level)
+      SectionHeader(icon = Icons.Outlined.GraphicEq, title = "Nivel de programa")
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = StudioSurface,
+        border = BorderStroke(1.dp, StudioHairline),
       ) {
-        SpeakerLayoutPreset.entries.forEach { preset ->
-          val selected = state.config.speakerLayout == preset
-          FilterChip(
-            selected = selected,
-            onClick = { onSelectLayout(preset) },
-            label = { Text(text = preset.shortName, style = MaterialTheme.typography.labelLarge) },
-            modifier = Modifier.testTag("layout_chip_${preset.shortName}"),
-            colors =
-              FilterChipDefaults.filterChipColors(
-                selectedContainerColor = AtmosCyanContainer,
-                selectedLabelColor = AtmosCyan,
-              ),
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          OpenJocDropdownRow(
+            label = "Dialnorm",
+            selectedText = state.config.dialnormMode.displayName,
+            options = DialnormMode.entries,
+            optionLabel = { it.displayName },
+            enabled = true,
+            testTag = "dialnorm_mode_dropdown",
+            onSelect = onSelectDialnormMode,
+          )
+
+          val activeDialnorm = state.activeTrack.analysisReport?.dialnormDb ?: -31
+          if (state.activeTrack.analysisReport?.isEac3JocDetected == true || activeDialnorm in -30..-1) {
+            val appliedAtten =
+              if (state.config.dialnormMode == DialnormMode.CALIBRATED && activeDialnorm in -30..-1) {
+                (-31 - activeDialnorm).coerceIn(-24, 0)
+              } else {
+                0
+              }
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = AtmosCyanContainer.copy(alpha = 0.55f),
+            ) {
+              Text(
+                text = "Dialnorm detectado: $activeDialnorm dB · Ajuste aplicado: ${if (appliedAtten == 0) "0 dB" else "$appliedAtten dB"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = AtmosCyan,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+              )
+            }
+          }
+
+          Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = "Ganancia de salida",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioInkSecondary,
+              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Text(
+                  text = "${"%+.1f".format(state.config.outputGainDb)} dB".replace("+0.0", "0.0"),
+                  style = MaterialTheme.typography.labelMedium,
+                  color = if (state.config.outputGainDb > 0f) ObjectAmber else AtmosCyan,
+                )
+                OutlinedButton(
+                  onClick = onResetOutputGain,
+                  enabled = state.config.outputGainDb != 0.0f,
+                  border = BorderStroke(1.dp, StudioHairline),
+                  modifier = Modifier.height(48.dp).testTag("reset_output_gain_button"),
+                ) {
+                  Icon(imageVector = Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(4.dp))
+                  Text("Restablecer", style = MaterialTheme.typography.labelMedium)
+                }
+              }
+            }
+            Slider(
+              value = state.config.outputGainDb.coerceIn(-12f, 12f),
+              onValueChange = onOutputGainChange,
+              valueRange = -12f..12f,
+              steps = 47, // 0.5 dB steps
+              colors =
+                SliderDefaults.colors(
+                  thumbColor = AtmosCyan,
+                  activeTrackColor = AtmosCyan,
+                  inactiveTrackColor = StudioSurfaceHigh,
+                ),
+              modifier = Modifier.fillMaxWidth().testTag("output_gain_slider"),
+            )
+          }
+
+          Text(
+            text =
+              "Calibrado respeta el dialnorm incluido en el flujo E-AC-3.\n" +
+                "Unity desactiva la ganancia dialnorm por compatibilidad y puede sonar más fuerte.\n" +
+                "0.0 dB deja el nivel sin cambios. La ganancia positiva puede causar saturación (clipping).",
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioInkMuted,
           )
         }
       }
@@ -472,6 +613,80 @@ private fun SectionHeader(icon: androidx.compose.ui.graphics.vector.ImageVector,
   ) {
     Icon(imageVector = icon, contentDescription = null, tint = AtmosCyan, modifier = Modifier.size(18.dp))
     Text(text = title, style = MaterialTheme.typography.titleMedium, color = StudioInk)
+  }
+}
+
+private fun hrtfDropdownLabel(profile: HrtfProfile): String =
+  when (profile) {
+    HrtfProfile.SADIE_II_D1_KU100 -> "SADIE II — KU100 (Predeterminado)"
+    HrtfProfile.SADIE_II_D2_KEMAR -> "SADIE II — KEMAR"
+    HrtfProfile.CUSTOM_SOFA -> "SOFA personalizado"
+  }
+
+@Composable
+private fun <T> OpenJocDropdownRow(
+  label: String,
+  selectedText: String,
+  options: List<T>,
+  optionLabel: (T) -> String,
+  enabled: Boolean,
+  testTag: String,
+  onSelect: (T) -> Unit,
+) {
+  var expanded by remember { mutableStateOf(false) }
+  Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Text(text = label, style = MaterialTheme.typography.bodySmall, color = StudioInkSecondary)
+    Box(modifier = Modifier.fillMaxWidth()) {
+      Surface(
+        onClick = { if (enabled) expanded = true },
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        color = StudioSurfaceHigh,
+        border = BorderStroke(1.dp, if (expanded) AtmosCyan else StudioHairline),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag(testTag),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = selectedText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (enabled) StudioInk else StudioInkMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+          Icon(
+            imageVector = Icons.Rounded.ArrowDropDown,
+            contentDescription = label,
+            tint = if (enabled) AtmosCyan else StudioInkMuted,
+          )
+        }
+      }
+      DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = { expanded = false },
+        containerColor = StudioSurfaceHigh,
+      ) {
+        options.forEach { option ->
+          DropdownMenuItem(
+            text = {
+              Text(
+                text = optionLabel(option),
+                style = MaterialTheme.typography.bodyMedium,
+                color = StudioInk,
+              )
+            },
+            onClick = {
+              expanded = false
+              onSelect(option)
+            },
+          )
+        }
+      }
+    }
   }
 }
 

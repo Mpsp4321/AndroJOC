@@ -1,10 +1,11 @@
 package com.example.binaural
 
+import com.example.openjoc.AudioObjectMeta
 import com.example.openjoc.DecodedJocFrame
+import com.example.openjoc.DialnormMode
 import com.example.openjoc.EmdfPacketInfo
 import com.example.openjoc.HeadPose
 import com.example.openjoc.HrtfProfile
-import com.example.openjoc.AudioObjectMeta
 import com.example.openjoc.SpeakerLayoutPreset
 import kotlin.math.PI
 import kotlin.math.abs
@@ -27,6 +28,8 @@ data class BinauralRenderConfig(
   val crossfeedAmount: Float = 0.14f, // 0..1 gentle stereo crossfeed
   val bypassToStereo: Boolean = false,
   val enableJocObjects: Boolean = true,
+  val dialnormMode: DialnormMode = DialnormMode.CALIBRATED,
+  val outputGainDb: Float = 0.0f, // -12..+12 dB
   val customSofa: CustomSofaDataset? = null,
 )
 
@@ -262,7 +265,18 @@ class BinauralRenderer(
       }
     }
 
-    // 4. DC Blocker, Soft-Knee Limiter & optional Metering
+    // 4. Program Level (E-AC-3 Dialnorm + Output Gain), DC Blocker, Soft-Knee Limiter & optional Metering
+    val dialnormAttenDb =
+      if (config.dialnormMode == DialnormMode.CALIBRATED && frame.emdf.dialnormDb in -30..-1) {
+        (-31 - frame.emdf.dialnormDb).toFloat().coerceIn(-24f, 0f)
+      } else {
+        0f
+      }
+    val totalGainDb = dialnormAttenDb + config.outputGainDb.coerceIn(-12f, 12f)
+    val programGainLin =
+      if (abs(totalGainDb) < 0.05f) 1f else 10.0.pow((totalGainDb / 20.0)).toFloat()
+    val applyProgramGain = abs(programGainLin - 1f) >= 0.002f
+
     var sumSqL = 0f
     var sumSqR = 0f
     var crossSum = 0f
@@ -274,9 +288,9 @@ class BinauralRenderer(
       val li = i * 2
       val ri = li + 1
 
-      // High-pass DC blocker (fc ≈ 7 Hz @ 48kHz)
-      val rawL = outInterleavedStereo[li]
-      val rawR = outInterleavedStereo[ri]
+      // High-pass DC blocker (fc ≈ 7 Hz @ 48kHz) + Program Level gain
+      val rawL = if (applyProgramGain) outInterleavedStereo[li] * programGainLin else outInterleavedStereo[li]
+      val rawR = if (applyProgramGain) outInterleavedStereo[ri] * programGainLin else outInterleavedStereo[ri]
       val dcL = rawL - dcPrevInL + 0.999f * dcPrevOutL
       val dcR = rawR - dcPrevInR + 0.999f * dcPrevOutR
       dcPrevInL = rawL

@@ -20,6 +20,7 @@ import com.example.data.AudioMetadataDecoder
 import com.example.data.DeviceMusicScanner
 import com.example.data.SpatialPreferencesRepository
 import com.example.openjoc.DemoAtmosStreamGenerator
+import com.example.openjoc.DialnormMode
 import com.example.openjoc.Eac3JocBitstreamParser
 import com.example.openjoc.HeadPose
 import com.example.openjoc.HeadPoseSource
@@ -27,6 +28,7 @@ import com.example.openjoc.HrtfProfile
 import com.example.openjoc.JocExtractionSummary
 import com.example.openjoc.OpenJocBackendMode
 import com.example.openjoc.OpenJocNativeBridge
+import com.example.openjoc.OpenJocOutputMode
 import com.example.openjoc.SpatialTrack
 import com.example.openjoc.SpeakerLayoutPreset
 import com.example.openjoc.StreamAnalysisReport
@@ -522,6 +524,23 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
 
   fun toggleBypassStereo() {
     updateConfigAndSave { it.copy(bypassToStereo = !it.bypassToStereo) }
+  }
+
+  fun setOutputMode(mode: OpenJocOutputMode) {
+    updateConfigAndSave { it.copy(bypassToStereo = (mode == OpenJocOutputMode.STEREO_SPEAKERS)) }
+  }
+
+  fun setDialnormMode(mode: DialnormMode) {
+    updateConfigAndSave { it.copy(dialnormMode = mode) }
+  }
+
+  fun setOutputGainDb(gainDb: Float) {
+    val snapped = (Math.round(gainDb.coerceIn(-12f, 12f) * 2f) / 2f)
+    updateConfigAndSave { it.copy(outputGainDb = snapped) }
+  }
+
+  fun resetOutputGain() {
+    updateConfigAndSave { it.copy(outputGainDb = 0.0f) }
   }
 
   fun setJocObjectsEnabled(enabled: Boolean) {

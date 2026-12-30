@@ -17,6 +17,24 @@ enum class OpenJocBackendMode(val displayName: String, val badgeLabel: String) {
 }
 
 /**
+ * Output semantics matching OpenJOC's LAV Audio Decoder configuration.
+ * Both modes output 2-channel PCM on Android headphones/speakers.
+ */
+enum class OpenJocOutputMode(val displayName: String) {
+  BINAURAL_HEADPHONES("Binaural (Auriculares)"),
+  STEREO_SPEAKERS("Stereo (Altavoces)"),
+}
+
+/**
+ * Programme dialnorm handling matching OpenJOC's Program Level settings.
+ * Standard Dolby E-AC-3 reference level is -31 dB.
+ */
+enum class DialnormMode(val displayName: String) {
+  CALIBRATED("Calibrado (Recomendado)"),
+  UNITY("Unity"),
+}
+
+/**
  * Embedded HRTF profiles aligned with OpenJOC's SADIE II built-in profiles
  * plus user-loaded SOFA profile support.
  */

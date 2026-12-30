@@ -403,9 +403,13 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
             composable(ROUTE_AUDIO) {
               BinauralScreen(
                 state = state,
+                onSelectOutputMode = vm::setOutputMode,
                 onSelectHrtf = vm::setHrtfProfile,
                 onSelectLayout = vm::setSpeakerLayout,
                 onImportSofa = launchSofaPicker,
+                onSelectDialnormMode = vm::setDialnormMode,
+                onOutputGainChange = vm::setOutputGainDb,
+                onResetOutputGain = vm::resetOutputGain,
                 onToggleJocObjects = vm::setJocObjectsEnabled,
                 onToggleSpatialScene = vm::setShowSpatialScene,
                 onToggleHeadTracking = vm::setHeadTrackingEnabled,

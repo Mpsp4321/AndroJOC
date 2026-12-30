@@ -123,6 +123,70 @@ class OpenJocBinauralTest {
   }
 
   @Test
+  fun programLevel_appliesCalibratedDialnormAndOutputGain() {
+    val renderer = BinauralRenderer(sampleRateHz = 48000)
+    val n = 512
+    val tone = FloatArray(n) { i -> (sin(2.0 * Math.PI * 1000.0 * i / 48000.0) * 0.4).toFloat() }
+    val frame =
+      DecodedJocFrame(
+        sampleRateHz = 48000,
+        frameSamples = n,
+        bedPcm = Array(12) { ch -> if (ch == 0 || ch == 1) tone else FloatArray(n) },
+        objectPcm = emptyArray(),
+        oamd = OamdFrame(bedChannelCount = 2, dynamicObjectCount = 0, objects = emptyList()),
+        emdf = EmdfPacketInfo(dialnormDb = -17), // 14 dB hotter than -31 dB reference
+      )
+    val out = FloatArray(n * 2)
+
+    renderer.resetState()
+    val unityTel =
+      renderer.renderFrame(
+        frame,
+        BinauralRenderConfig(
+          roomAmbience = 0f,
+          crossfeedAmount = 0f,
+          dialnormMode = com.example.openjoc.DialnormMode.UNITY,
+          outputGainDb = 0f,
+        ),
+        out,
+      )
+
+    renderer.resetState()
+    val calibratedTel =
+      renderer.renderFrame(
+        frame,
+        BinauralRenderConfig(
+          roomAmbience = 0f,
+          crossfeedAmount = 0f,
+          dialnormMode = com.example.openjoc.DialnormMode.CALIBRATED,
+          outputGainDb = 0f,
+        ),
+        out,
+      )
+    assertTrue(
+      "Calibrated dialnorm (-17 dB) must attenuate ~14 dB relative to Unity (unity=${unityTel.leftRmsDb}, cal=${calibratedTel.leftRmsDb})",
+      unityTel.leftRmsDb - calibratedTel.leftRmsDb > 12f && unityTel.leftRmsDb - calibratedTel.leftRmsDb < 16f,
+    )
+
+    renderer.resetState()
+    val boostedTel =
+      renderer.renderFrame(
+        frame,
+        BinauralRenderConfig(
+          roomAmbience = 0f,
+          crossfeedAmount = 0f,
+          dialnormMode = com.example.openjoc.DialnormMode.CALIBRATED,
+          outputGainDb = 6f,
+        ),
+        out,
+      )
+    assertTrue(
+      "Output gain +6 dB must boost calibrated level by ~6 dB (cal=${calibratedTel.leftRmsDb}, boost=${boostedTel.leftRmsDb})",
+      boostedTel.leftRmsDb - calibratedTel.leftRmsDb > 5f && boostedTel.leftRmsDb - calibratedTel.leftRmsDb < 7f,
+    )
+  }
+
+  @Test
   fun emdfOamdParser_extractsDynamicObjectsAndJocHeader() {
     val coords =
       listOf(

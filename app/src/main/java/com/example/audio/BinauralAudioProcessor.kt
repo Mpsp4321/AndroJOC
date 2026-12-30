@@ -36,6 +36,9 @@ class BinauralAudioProcessor(
   private var lowPowerMode: Boolean = false
 
   @Volatile
+  private var trackDialnormDb: Int = -31
+
+  @Volatile
   private var objectExtractor: Eac3JocObjectExtractor? = null
 
   @Volatile
@@ -69,6 +72,10 @@ class BinauralAudioProcessor(
 
   fun setLowPowerMode(enabled: Boolean) {
     lowPowerMode = enabled
+  }
+
+  fun setTrackDialnormDb(dialnormDb: Int) {
+    trackDialnormDb = if (dialnormDb in -31..-1) dialnormDb else -31
   }
 
   fun attachMetadataExtractor(
@@ -222,9 +229,17 @@ class BinauralAudioProcessor(
       if (effectiveLayout != activeConfig.speakerLayout) activeConfig.copy(speakerLayout = effectiveLayout)
       else activeConfig
 
+    val activeDialnorm = trackDialnormDb
+    val frameForRender =
+      if (activeDialnorm in -30..-1 && decodedFrame.emdf.dialnormDb != activeDialnorm) {
+        decodedFrame.copy(emdf = decodedFrame.emdf.copy(dialnormDb = activeDialnorm))
+      } else {
+        decodedFrame
+      }
+
     val tel =
       activeRenderer.renderFrame(
-        frame = decodedFrame,
+        frame = frameForRender,
         config = effectiveCfg,
         outInterleavedStereo = stereoFloatOut,
         computeRichTelemetry = rich,

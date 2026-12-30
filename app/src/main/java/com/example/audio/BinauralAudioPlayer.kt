@@ -270,7 +270,8 @@ class BinauralAudioPlayer(
     currentTrack = track
     lastKnownPtsUs = startPositionMs.coerceAtLeast(0L) * 1000L
     binauralProcessor.updateConfig(config)
-    binauralProcessor.setTelemetryEnabled(telemetryEnabled)
+    binauralProcessor.setTelemetryEnabled(telemetryEnabled && !appInBackground)
+    binauralProcessor.setTrackDialnormDb(track.analysisReport?.dialnormDb ?: -31)
 
     if (track.isDemo && track.demoProgram != null) {
       onJocSummaryChanged(

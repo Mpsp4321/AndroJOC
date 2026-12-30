@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.binaural.BinauralRenderConfig
+import com.example.openjoc.DialnormMode
 import com.example.openjoc.HrtfProfile
 import com.example.openjoc.SpatialTrack
 import com.example.openjoc.SpeakerLayoutPreset
@@ -40,6 +41,8 @@ class SpatialPreferencesRepository(private val context: Context) {
     val CROSSFEED = floatPreferencesKey("crossfeed")
     val BYPASS_STEREO = booleanPreferencesKey("bypass_stereo")
     val ENABLE_JOC_OBJECTS = booleanPreferencesKey("enable_joc_objects")
+    val DIALNORM_MODE = stringPreferencesKey("dialnorm_mode")
+    val OUTPUT_GAIN_DB = floatPreferencesKey("output_gain_db")
     val SHOW_SPATIAL_SCENE = booleanPreferencesKey("show_spatial_scene")
     val FAVORITE_IDS = stringSetPreferencesKey("favorite_track_ids")
     val IMPORTED_TRACKS_JSON = stringPreferencesKey("imported_tracks_json")
@@ -56,6 +59,10 @@ class SpatialPreferencesRepository(private val context: Context) {
         prefs[Keys.SPEAKER_LAYOUT]
           ?.let { runCatching { SpeakerLayoutPreset.valueOf(it) }.getOrNull() }
           ?: SpeakerLayoutPreset.ATMOS_7_1_4
+      val dialnormMode =
+        prefs[Keys.DIALNORM_MODE]
+          ?.let { runCatching { DialnormMode.valueOf(it) }.getOrNull() }
+          ?: DialnormMode.CALIBRATED
       val config =
         BinauralRenderConfig(
           hrtfProfile = profile,
@@ -66,6 +73,8 @@ class SpatialPreferencesRepository(private val context: Context) {
           crossfeedAmount = prefs[Keys.CROSSFEED] ?: 0.14f,
           bypassToStereo = prefs[Keys.BYPASS_STEREO] ?: false,
           enableJocObjects = prefs[Keys.ENABLE_JOC_OBJECTS] ?: true,
+          dialnormMode = dialnormMode,
+          outputGainDb = (prefs[Keys.OUTPUT_GAIN_DB] ?: 0.0f).coerceIn(-12f, 12f),
         )
       PersistedAppPreferences(
         config = config,
@@ -86,6 +95,8 @@ class SpatialPreferencesRepository(private val context: Context) {
       prefs[Keys.CROSSFEED] = config.crossfeedAmount
       prefs[Keys.BYPASS_STEREO] = config.bypassToStereo
       prefs[Keys.ENABLE_JOC_OBJECTS] = config.enableJocObjects
+      prefs[Keys.DIALNORM_MODE] = config.dialnormMode.name
+      prefs[Keys.OUTPUT_GAIN_DB] = config.outputGainDb
     }
   }
 
