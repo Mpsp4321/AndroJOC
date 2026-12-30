@@ -51,6 +51,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -339,12 +344,25 @@ fun StageScreen(
         )
       }
 
-      // Timeline Scrubber
+      // Timeline Scrubber (commits seek once on release/tap to avoid overlapping decoder flushes)
       Column(modifier = Modifier.fillMaxWidth()) {
         val dur = state.durationMs.coerceAtLeast(1L).toFloat()
+        var isDragging by remember { mutableStateOf(false) }
+        var dragPosMs by remember { mutableFloatStateOf(0f) }
+        val displayedPosMs =
+          if (isDragging) dragPosMs.coerceIn(0f, dur).toLong()
+          else state.positionMs.coerceIn(0L, state.durationMs)
         Slider(
-          value = state.positionMs.coerceIn(0L, state.durationMs).toFloat(),
-          onValueChange = { onSeek(it.toLong()) },
+          value = displayedPosMs.toFloat(),
+          onValueChange = { value ->
+            isDragging = true
+            dragPosMs = value
+          },
+          onValueChangeFinished = {
+            val targetMs = dragPosMs.coerceIn(0f, dur).toLong()
+            isDragging = false
+            onSeek(targetMs)
+          },
           valueRange = 0f..dur,
           colors =
             SliderDefaults.colors(
@@ -359,7 +377,7 @@ fun StageScreen(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Text(
-            text = formatDuration(state.positionMs),
+            text = formatDuration(displayedPosMs),
             style = MaterialTheme.typography.labelSmall,
             color = StudioInkMuted,
           )

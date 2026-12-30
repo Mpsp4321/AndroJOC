@@ -7,6 +7,8 @@ import android.media.AudioTrack
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes as Media3AudioAttributes
 import androidx.media3.common.C
@@ -16,8 +18,13 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import kotlin.math.abs
 import com.example.binaural.BinauralRenderConfig
 import com.example.binaural.BinauralRenderer
 import com.example.binaural.BinauralTelemetry
@@ -81,6 +88,9 @@ class BinauralAudioPlayer(
   private var telemetryEnabled: Boolean = false
 
   @Volatile
+  private var appInBackground: Boolean = false
+
+  @Volatile
   private var currentTrack: SpatialTrack? = null
 
   @Volatile
@@ -88,6 +98,15 @@ class BinauralAudioPlayer(
 
   @Volatile
   private var pendingSeekMs: Long = -1L
+
+  @Volatile
+  private var pendingSeekTargetMs: Long = -1L
+
+  @Volatile
+  private var pendingSeekDeadlineMs: Long = 0L
+
+  @Volatile
+  private var hasLoadedExoTrack: Boolean = false
 
   @Volatile
   private var lastKnownPtsUs: Long = 0L
@@ -105,6 +124,13 @@ class BinauralAudioPlayer(
       ptsUsProvider = { lastKnownPtsUs },
     )
 
+    val bufferSizeProvider =
+      DefaultAudioTrackBufferSizeProvider.Builder()
+        .setMinPcmBufferDurationUs(400_000) // 400 ms cushion for low-end CPUs (Moto e7 Plus)
+        .setMaxPcmBufferDurationUs(1_000_000) // 1 s max cushion in background/doze
+        .setPcmBufferMultiplicationFactor(4)
+        .build()
+
     val renderersFactory =
       object : DefaultRenderersFactory(context) {
         override fun buildAudioSink(
@@ -113,6 +139,7 @@ class BinauralAudioPlayer(
           enableAudioTrackPlaybackParams: Boolean,
         ): AudioSink {
           return DefaultAudioSink.Builder(context)
+            .setAudioTrackBufferSizeProvider(bufferSizeProvider)
             .setAudioProcessors(arrayOf(binauralProcessor))
             .build()
         }
@@ -120,8 +147,17 @@ class BinauralAudioPlayer(
         setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
       }
 
+    val extractorsFactory =
+      DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
+        .setConstantBitrateSeekingAlwaysEnabled(true)
+
+    val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+
     val player =
       ExoPlayer.Builder(context, renderersFactory)
+        .setMediaSourceFactory(mediaSourceFactory)
+        .setWakeMode(C.WAKE_MODE_LOCAL) // Keeps CPU awake during background playback
         .setAudioAttributes(
           Media3AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -130,6 +166,7 @@ class BinauralAudioPlayer(
           true,
         )
         .build()
+    player.setSeekParameters(SeekParameters.EXACT)
 
     player.addListener(
       object : Player.Listener {
@@ -138,14 +175,38 @@ class BinauralAudioPlayer(
             val dur =
               player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
                 ?: currentTrack?.durationMs ?: 1L
-            lastKnownPtsUs = player.currentPosition.coerceAtLeast(0L) * 1000L
-            onPositionChanged(player.currentPosition.coerceAtLeast(0L), dur)
+            val rawPos = player.currentPosition.coerceAtLeast(0L)
+            val reportedPos = applyPendingSeekGuard(rawPos)
+            lastKnownPtsUs = reportedPos * 1000L
+            onPositionChanged(reportedPos, dur)
           } else if (playbackState == Player.STATE_ENDED) {
+            pendingSeekTargetMs = -1L
             onPlaybackFinished()
           }
         }
 
+        override fun onPositionDiscontinuity(
+          oldPosition: Player.PositionInfo,
+          newPosition: Player.PositionInfo,
+          reason: Int,
+        ) {
+          if (
+            reason == Player.DISCONTINUITY_REASON_SEEK ||
+              reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+          ) {
+            val newPosMs = newPosition.positionMs.coerceAtLeast(0L)
+            pendingSeekTargetMs = -1L
+            pendingSeekDeadlineMs = 0L
+            lastKnownPtsUs = newPosMs * 1000L
+            val dur =
+              player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
+                ?: currentTrack?.durationMs ?: 1L
+            onPositionChanged(newPosMs, dur)
+          }
+        }
+
         override fun onPlayerError(error: PlaybackException) {
+          pendingSeekTargetMs = -1L
           val detail = error.cause?.message ?: error.message ?: "Unable to decode audio stream."
           onError("Playback error: $detail")
         }
@@ -156,6 +217,19 @@ class BinauralAudioPlayer(
     return player
   }
 
+  private fun applyPendingSeekGuard(playerPosMs: Long): Long {
+    val target = pendingSeekTargetMs
+    if (target < 0L) return playerPosMs
+    val now = SystemClock.elapsedRealtime()
+    if (now > pendingSeekDeadlineMs || abs(playerPosMs - target) <= 2000L) {
+      pendingSeekTargetMs = -1L
+      pendingSeekDeadlineMs = 0L
+      return playerPosMs
+    }
+    // Keep UI anchored to requested seek position during flush/decoder preroll
+    return target
+  }
+
   fun updateConfig(newConfig: BinauralRenderConfig) {
     config = newConfig
     binauralProcessor.updateConfig(newConfig)
@@ -163,7 +237,32 @@ class BinauralAudioPlayer(
 
   fun setTelemetryEnabled(enabled: Boolean) {
     telemetryEnabled = enabled
-    binauralProcessor.setTelemetryEnabled(enabled)
+    binauralProcessor.setTelemetryEnabled(enabled && !appInBackground)
+  }
+
+  /**
+   * Adapts buffering, telemetry, and UI polling when the app moves to/from background so
+   * low-resource devices (e.g., Snapdragon 460 / Moto e7 Plus) play without dropouts or lag.
+   */
+  fun setAppInBackground(inBackground: Boolean) {
+    appInBackground = inBackground
+    binauralProcessor.setLowPowerMode(inBackground)
+    binauralProcessor.setTelemetryEnabled(telemetryEnabled && !inBackground)
+    if (inBackground) {
+      positionPollJob?.cancel()
+      positionPollJob = null
+    } else if (currentTrack?.isDemo == false) {
+      mainHandler.post {
+        val player = exoPlayer
+        if (player != null && player.isPlaying) {
+          val pos = applyPendingSeekGuard(player.currentPosition.coerceAtLeast(0L))
+          val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: currentTrack?.durationMs ?: 1L
+          lastKnownPtsUs = pos * 1000L
+          onPositionChanged(pos, dur)
+          startPositionPolling()
+        }
+      }
+    }
   }
 
   fun playTrack(track: SpatialTrack, startPositionMs: Long = 0L) {
@@ -202,20 +301,63 @@ class BinauralAudioPlayer(
     }
   }
 
+  /**
+   * Resumes playback on the already-loaded track without tearing down the decoder or
+   * resetting the seek position. Returns false if no active track is loaded yet.
+   */
+  fun resume(): Boolean {
+    val track = currentTrack ?: return false
+    return if (track.isDemo) {
+      if (demoJob?.isActive == true && audioTrack != null) {
+        isDemoPlaying = true
+        try {
+          audioTrack?.play()
+        } catch (_: IllegalStateException) {
+        }
+        true
+      } else {
+        false
+      }
+    } else {
+      val player = exoPlayer
+      if (hasLoadedExoTrack && player != null) {
+        mainHandler.post {
+          player.playWhenReady = true
+          player.play()
+          startPositionPolling()
+        }
+        true
+      } else {
+        false
+      }
+    }
+  }
+
   fun seekTo(positionMs: Long) {
-    val clamped = positionMs.coerceAtLeast(0L)
+    val dur = currentTrack?.durationMs?.takeIf { it > 0L }
+    val clamped = if (dur != null) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
     lastKnownPtsUs = clamped * 1000L
     if (currentTrack?.isDemo == true) {
       pendingSeekMs = clamped
       demoGenerator.seekToMs(clamped)
+      onPositionChanged(clamped, dur ?: 1L)
     } else {
+      pendingSeekTargetMs = clamped
+      pendingSeekDeadlineMs = SystemClock.elapsedRealtime() + 1400L
       objectExtractor.onSeek(clamped)
-      mainHandler.post { exoPlayer?.seekTo(clamped) }
+      mainHandler.post {
+        val player = exoPlayer ?: return@post
+        binauralProcessor.resetRenderer()
+        player.seekTo(clamped)
+      }
     }
   }
 
   fun stop() {
     isDemoPlaying = false
+    pendingSeekTargetMs = -1L
+    pendingSeekDeadlineMs = 0L
+    hasLoadedExoTrack = false
     demoJob?.cancel()
     demoJob = null
     objectExtractor.stop()
@@ -248,34 +390,43 @@ class BinauralAudioPlayer(
       try {
         val player = ensureExoPlayer()
         binauralProcessor.resetRenderer()
-        player.setMediaItem(MediaItem.fromUri(uri))
-        if (startPositionMs > 0L) {
-          player.seekTo(startPositionMs)
+        val startMs = startPositionMs.coerceAtLeast(0L)
+        if (startMs > 0L) {
+          pendingSeekTargetMs = startMs
+          pendingSeekDeadlineMs = SystemClock.elapsedRealtime() + 1400L
+        } else {
+          pendingSeekTargetMs = -1L
+          pendingSeekDeadlineMs = 0L
         }
+        player.setMediaItem(MediaItem.fromUri(uri), startMs)
+        hasLoadedExoTrack = true
         player.prepare()
         player.playWhenReady = true
         startPositionPolling()
       } catch (t: Throwable) {
+        hasLoadedExoTrack = false
         onError(t.message ?: "Failed to start software E-AC-3 decoder.")
       }
     }
   }
 
   private fun startPositionPolling() {
+    if (appInBackground) return
     positionPollJob?.cancel()
     positionPollJob =
       mainScope.launch {
-        while (isActive) {
+        while (isActive && !appInBackground) {
           val player = exoPlayer
           if (player != null && player.isPlaying) {
-            val pos = player.currentPosition.coerceAtLeast(0L)
+            val rawPos = player.currentPosition.coerceAtLeast(0L)
+            val pos = applyPendingSeekGuard(rawPos)
             lastKnownPtsUs = pos * 1000L
             val dur =
               player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
                 ?: currentTrack?.durationMs ?: 1L
             onPositionChanged(pos, dur)
           }
-          delay(if (telemetryEnabled) 120L else 280L)
+          delay(if (telemetryEnabled) 140L else 320L)
         }
       }
   }
@@ -287,6 +438,7 @@ class BinauralAudioPlayer(
 
     demoJob =
       dspScope.launch {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         try {
           val outTrack = createAudioTrack()
           val stereoOut = FloatArray(FRAME_SAMPLES * 2)
@@ -309,9 +461,17 @@ class BinauralAudioPlayer(
               pendingSeekMs = -1L
             }
 
-            val rich = telemetryEnabled
+            val lp = appInBackground
+            val rich = telemetryEnabled && !lp
             val frame = demoGenerator.nextFrame(program, FRAME_SAMPLES)
-            val telemetry = renderer.renderFrame(frame, config, stereoOut, computeRichTelemetry = rich)
+            val telemetry =
+              renderer.renderFrame(
+                frame = frame,
+                config = config,
+                outInterleavedStereo = stereoOut,
+                computeRichTelemetry = rich,
+                lowPowerMode = lp,
+              )
 
             val written = outTrack.write(stereoOut, 0, stereoOut.size, AudioTrack.WRITE_BLOCKING)
             if (written < 0) {
@@ -323,9 +483,15 @@ class BinauralAudioPlayer(
             if (rich && telemetryTick % 2 == 0) {
               onTelemetry(telemetry)
             }
-            if (telemetryTick % (if (rich) 2 else 12) == 0) {
+            if (!lp && telemetryTick % (if (rich) 2 else 12) == 0) {
               val pos = demoGenerator.currentPositionMs()
               onPositionChanged(pos, track.durationMs)
+              if (pos >= track.durationMs) {
+                demoGenerator.reset()
+                onPlaybackFinished()
+              }
+            } else if (lp && telemetryTick % 24 == 0) {
+              val pos = demoGenerator.currentPositionMs()
               if (pos >= track.durationMs) {
                 demoGenerator.reset()
                 onPlaybackFinished()
@@ -344,12 +510,13 @@ class BinauralAudioPlayer(
   }
 
   private fun createAudioTrack(): AudioTrack {
+    val targetCushionBytes = (SAMPLE_RATE * 2 * 4 * 400L / 1000L).toInt() // ~400 ms float PCM cushion
     val minBytes =
       AudioTrack.getMinBufferSize(
         SAMPLE_RATE,
         AudioFormat.CHANNEL_OUT_STEREO,
         AudioFormat.ENCODING_PCM_FLOAT,
-      ).coerceAtLeast(FRAME_SAMPLES * 2 * 4 * 4)
+      ).coerceAtLeast(targetCushionBytes)
 
     val track =
       AudioTrack.Builder()

@@ -58,10 +58,16 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -143,6 +149,19 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
   val snackbarHostState = remember { SnackbarHostState() }
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_START -> vm.setAppInBackground(false)
+        Lifecycle.Event.ON_STOP -> vm.setAppInBackground(true)
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   val audioPermission =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -189,6 +208,26 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
   }
   val launchSofaPicker = {
     openSofaLauncher.launch(arrayOf("*/*"))
+  }
+
+  var askedPostNotifications by remember { mutableStateOf(false) }
+  val notificationPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+  LaunchedEffect(state.isPlaying) {
+    if (
+      state.isPlaying &&
+        !askedPostNotifications &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    ) {
+      val granted =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      askedPostNotifications = true
+      if (!granted) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+      }
+    }
   }
 
   LaunchedEffect(state.statusMessage) {

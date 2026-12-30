@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -52,19 +54,21 @@ fun SpatialSoundfieldDome(
   onManualRotate: (yawDelta: Float, pitchDelta: Float) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val labelPaint =
+  val labelPaint = remember {
     Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = android.graphics.Color.argb(215, 210, 224, 240)
-      textSize = 24f
+      color = android.graphics.Color.argb(200, 195, 212, 232)
+      textSize = 22f
       textAlign = Paint.Align.CENTER
     }
-  val objectLabelPaint =
+  }
+  val objectLabelPaint = remember {
     Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = android.graphics.Color.argb(245, 255, 200, 110)
-      textSize = 23f
+      color = android.graphics.Color.argb(255, 255, 240, 200)
+      textSize = 20f
       isFakeBoldText = true
       textAlign = Paint.Align.CENTER
     }
+  }
 
   Box(
     modifier =
@@ -151,9 +155,26 @@ fun SpatialSoundfieldDome(
         }
       }
 
-      // Draw dynamic JOC audio objects with motion trails & stems
-      val dynamicObjs = objects.filter { !it.isBedChannel }
+      // Draw ALL dynamic JOC audio objects sorted by RMS so loudest objects appear on top
+      val dynamicObjs = objects.filter { !it.isBedChannel }.sortedBy { it.activeRms }
+      val useCompactLabels = dynamicObjs.size > 6
+      val earLevelPalette =
+        listOf(
+          Color(0xFF4DD0E1), // Electric cyan-teal
+          Color(0xFFFF8A65), // Warm coral
+          Color(0xFF7CE8A6), // Mint green
+          Color(0xFFB39DDB), // Soft iris
+        )
+
       dynamicObjs.forEach { obj ->
+        val orbColor =
+          when {
+            isBypassed -> Color(0xFF9AA8BC)
+            obj.elevationDeg > 20f -> ObjectAmber
+            obj.elevationDeg > 6f -> Color(0xFFFF8A65)
+            else -> earLevelPalette[(obj.id and 0x7FFFFFFF) % earLevelPalette.size]
+          }
+
         // Draw motion trail in top-down/perspective modes
         if (obj.trail.size >= 2 && cameraMode != DomeCameraMode.ELEVATION) {
           val path = Path()
@@ -161,48 +182,77 @@ fun SpatialSoundfieldDome(
             val dx = (0.5f - tx) * 2f
             val dy = (0.5f - ty) * 2f
             val tAz = Math.toDegrees(kotlin.math.atan2(dx.toDouble(), dy.toDouble())).toFloat()
-            val pt = projectPoint(tAz, obj.elevationDeg * 0.85f, 0.92f, cx, cy, radius, cameraMode)
+            val pt = projectPoint(tAz, obj.elevationDeg * 0.85f, 0.90f, cx, cy, radius, cameraMode)
             if (i == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
           }
           drawPath(
             path = path,
-            color = ObjectAmber.copy(alpha = 0.35f),
-            style = Stroke(width = 3f, cap = StrokeCap.Round),
+            color = orbColor.copy(alpha = 0.42f),
+            style = Stroke(width = 2.6f, cap = StrokeCap.Round),
           )
         }
 
-        val pos = projectPoint(obj.azimuthDeg, obj.elevationDeg, 0.92f, cx, cy, radius, cameraMode)
-        val ground = projectPoint(obj.azimuthDeg, 0f, 0.92f, cx, cy, radius, cameraMode)
+        val pos = projectPoint(obj.azimuthDeg, obj.elevationDeg, 0.90f, cx, cy, radius, cameraMode)
+        val ground = projectPoint(obj.azimuthDeg, 0f, 0.90f, cx, cy, radius, cameraMode)
 
-        // Vertical stem linking floating object to ear plane
-        if (cameraMode != DomeCameraMode.TOP_DOWN && obj.elevationDeg > 5f) {
+        // Vertical stem linking elevated objects to ear plane
+        if (cameraMode != DomeCameraMode.TOP_DOWN && obj.elevationDeg > 10f) {
           drawLine(
-            color = ObjectAmber.copy(alpha = 0.42f),
+            color = orbColor.copy(alpha = 0.40f),
             start = ground,
             end = pos,
-            strokeWidth = 2f,
+            strokeWidth = 1.8f,
           )
-          drawCircle(color = ObjectAmber.copy(alpha = 0.32f), radius = 3.5f, center = ground)
+          drawCircle(color = orbColor.copy(alpha = 0.30f), radius = 3f, center = ground)
         }
 
         val energyBoost = (obj.activeRms * 22f).coerceIn(0f, 20f)
-        val orbColor = if (isBypassed) Color(0xFF9AA8BC) else ObjectAmber
         drawCircle(
           brush =
             Brush.radialGradient(
-              colors = listOf(orbColor.copy(alpha = 0.6f), orbColor.copy(alpha = 0.0f)),
+              colors = listOf(orbColor.copy(alpha = 0.58f), orbColor.copy(alpha = 0.0f)),
               center = pos,
-              radius = 18f + energyBoost,
+              radius = 15f + energyBoost,
             ),
-          radius = 18f + energyBoost,
+          radius = 15f + energyBoost,
           center = pos,
         )
-        drawCircle(color = orbColor, radius = 8.5f + obj.activeRms * 4f, center = pos)
-        drawCircle(color = Color.White.copy(alpha = 0.9f), radius = 3f, center = pos)
+        val coreRadius = (if (useCompactLabels) 7f else 8.5f) + (obj.activeRms * 4f).coerceIn(0f, 4.5f)
+        drawCircle(color = orbColor, radius = coreRadius, center = pos)
+        drawCircle(color = Color.White.copy(alpha = 0.92f), radius = 2.6f, center = pos)
 
-        val shortLabel = obj.label.take(12)
+        val shortLabel =
+          if (useCompactLabels) {
+            if (obj.label.startsWith("O") && obj.label.length <= 4) obj.label else obj.label.take(4)
+          } else {
+            obj.label.take(10)
+          }
+        val textWidth = objectLabelPaint.measureText(shortLabel)
+        val pillW = textWidth + 12f
+        val pillH = 24f
+        val labelTopY = pos.y + coreRadius + 4f
+        drawRoundRect(
+          color = Color(0xCC0D1420),
+          topLeft = Offset(pos.x - pillW * 0.5f, labelTopY),
+          size = Size(pillW, pillH),
+          cornerRadius = CornerRadius(6f, 6f),
+        )
+        drawRoundRect(
+          color = orbColor.copy(alpha = 0.55f),
+          topLeft = Offset(pos.x - pillW * 0.5f, labelTopY),
+          size = Size(pillW, pillH),
+          cornerRadius = CornerRadius(6f, 6f),
+          style = Stroke(width = 1f),
+        )
+        objectLabelPaint.color =
+          android.graphics.Color.argb(
+            245,
+            (orbColor.red * 255).toInt().coerceIn(170, 255),
+            (orbColor.green * 255).toInt().coerceIn(170, 255),
+            (orbColor.blue * 255).toInt().coerceIn(170, 255),
+          )
         drawIntoCanvas { canvas ->
-          canvas.nativeCanvas.drawText(shortLabel, pos.x, pos.y + 26f, objectLabelPaint)
+          canvas.nativeCanvas.drawText(shortLabel, pos.x, labelTopY + 18f, objectLabelPaint)
         }
       }
     }

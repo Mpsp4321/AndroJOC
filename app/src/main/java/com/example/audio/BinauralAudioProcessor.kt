@@ -33,6 +33,9 @@ class BinauralAudioProcessor(
   private var telemetryEnabled: Boolean = false
 
   @Volatile
+  private var lowPowerMode: Boolean = false
+
+  @Volatile
   private var objectExtractor: Eac3JocObjectExtractor? = null
 
   @Volatile
@@ -48,11 +51,13 @@ class BinauralAudioProcessor(
   private var inputEncoding: Int = C.ENCODING_PCM_16BIT
   private var inputSampleRate: Int = 48000
 
-  private val blockSamples = 512
+  private val blockSamples = 1024
   private val bedBuffers = Array(12) { FloatArray(blockSamples) }
   private val stereoFloatOut = FloatArray(blockSamples * 2)
   private var fillIndex = 0
   private var frameCounter = 0L
+  private var lastObservedPtsUs = -1L
+  private var blockPtsOffsetUs = 0L
 
   fun updateConfig(newConfig: BinauralRenderConfig) {
     config = newConfig
@@ -60,6 +65,10 @@ class BinauralAudioProcessor(
 
   fun setTelemetryEnabled(enabled: Boolean) {
     telemetryEnabled = enabled
+  }
+
+  fun setLowPowerMode(enabled: Boolean) {
+    lowPowerMode = enabled
   }
 
   fun attachMetadataExtractor(
@@ -74,6 +83,8 @@ class BinauralAudioProcessor(
     activeRenderer.resetState()
     reconstructor.reset()
     fillIndex = 0
+    lastObservedPtsUs = -1L
+    blockPtsOffsetUs = 0L
     for (b in bedBuffers) b.fill(0f)
   }
 
@@ -157,6 +168,8 @@ class BinauralAudioProcessor(
 
   override fun onFlush() {
     fillIndex = 0
+    lastObservedPtsUs = -1L
+    blockPtsOffsetUs = 0L
     for (b in bedBuffers) b.fill(0f)
     activeRenderer.resetState()
     reconstructor.reset()
@@ -171,8 +184,15 @@ class BinauralAudioProcessor(
 
   private fun renderAndEmitBlock(outBuf: ByteBuffer, sampleCount: Int) {
     val activeConfig = config
-    val rich = telemetryEnabled
-    val currentPtsUs = playbackPtsUsProvider()
+    val lp = lowPowerMode
+    val rich = telemetryEnabled && !lp
+    val basePtsUs = playbackPtsUsProvider()
+    if (basePtsUs != lastObservedPtsUs) {
+      lastObservedPtsUs = basePtsUs
+      blockPtsOffsetUs = 0L
+    }
+    val currentPtsUs = basePtsUs + blockPtsOffsetUs
+    blockPtsOffsetUs += (sampleCount.toLong() * 1_000_000L) / inputSampleRate.coerceAtLeast(1)
     val timedOamd = objectExtractor?.lookupFrameForPts(currentPtsUs)
 
     // Reconstruct 7.1.4 height bed + steered dynamic objects when enabled & multichannel core present
@@ -208,6 +228,7 @@ class BinauralAudioProcessor(
         config = effectiveCfg,
         outInterleavedStereo = stereoFloatOut,
         computeRichTelemetry = rich,
+        lowPowerMode = lp,
       )
 
     val sampleOutCount = sampleCount * 2
@@ -216,7 +237,7 @@ class BinauralAudioProcessor(
       outBuf.putShort(pcm16)
     }
 
-    if (rich && frameCounter % 3L == 0L) {
+    if (rich && frameCounter % 2L == 0L) {
       onTelemetry(tel)
     }
   }

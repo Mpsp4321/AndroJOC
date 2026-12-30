@@ -3,10 +3,13 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.BinauralAudioPlayer
+import com.example.audio.PlaybackControlBridge
+import com.example.audio.PlaybackNotificationService
 import com.example.binaural.BinauralRenderConfig
 import com.example.binaural.BinauralTelemetry
 import com.example.binaural.CustomSofaDataset
@@ -155,6 +158,12 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
       }
     }
 
+  private var loadedTrackId: String? = null
+  private var lastNotifSyncMs: Long = 0L
+  private var lastNotifPlaying: Boolean = false
+  private var lastNotifTrackId: String? = null
+  private var isAppInBackground: Boolean = false
+
   private val audioPlayer =
     BinauralAudioPlayer(
       context = application,
@@ -162,13 +171,56 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
       onJocSummaryChanged = { summary -> _uiState.update { it.copy(jocSummary = summary) } },
       onPositionChanged = { pos, dur ->
         _uiState.update { it.copy(positionMs = pos, durationMs = dur.coerceAtLeast(1L)) }
+        syncNotification(force = false)
       },
       onPlaybackFinished = { handleTrackEnded() },
-      onError = { msg -> _uiState.update { it.copy(isPlaying = false, statusMessage = msg) } },
+      onError = { msg ->
+        _uiState.update { it.copy(isPlaying = false, statusMessage = msg) }
+        syncNotification(force = true)
+      },
     )
 
   init {
     audioPlayer.setTelemetryEnabled(false)
+    PlaybackControlBridge.listener =
+      object : PlaybackControlBridge.Listener {
+        override fun onRemotePlay() {
+          viewModelScope.launch {
+            if (!_uiState.value.isPlaying) togglePlayPause()
+          }
+        }
+
+        override fun onRemotePause() {
+          viewModelScope.launch {
+            if (_uiState.value.isPlaying) togglePlayPause()
+          }
+        }
+
+        override fun onRemoteTogglePlayPause() {
+          viewModelScope.launch { togglePlayPause() }
+        }
+
+        override fun onRemoteNext() {
+          viewModelScope.launch { nextTrack() }
+        }
+
+        override fun onRemotePrevious() {
+          viewModelScope.launch { previousTrack() }
+        }
+
+        override fun onRemoteSeekTo(positionMs: Long) {
+          viewModelScope.launch { seekTo(positionMs) }
+        }
+
+        override fun onRemoteStop() {
+          viewModelScope.launch {
+            audioPlayer.stop()
+            loadedTrackId = null
+            _uiState.update { it.copy(isPlaying = false, positionMs = 0L) }
+            PlaybackNotificationService.stopService(getApplication())
+          }
+        }
+      }
     _uiState.update {
       it.copy(
         isGyroscopeAvailable = headTracker.isHardwareAvailable,
@@ -201,14 +253,23 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     if (state.isPlaying) {
       audioPlayer.pause()
       _uiState.update { it.copy(isPlaying = false) }
+      syncNotification(force = true)
     } else {
-      val pos = if (state.positionMs >= state.durationMs - 200L) 0L else state.positionMs
-      audioPlayer.playTrack(state.activeTrack, pos)
+      val atEnd = state.positionMs >= (state.durationMs - 250L).coerceAtLeast(0L)
+      val resumed =
+        !atEnd && loadedTrackId == state.activeTrack.id && audioPlayer.resume()
+      if (!resumed) {
+        val pos = if (atEnd) 0L else state.positionMs
+        loadedTrackId = state.activeTrack.id
+        audioPlayer.playTrack(state.activeTrack, pos)
+      }
       _uiState.update { it.copy(isPlaying = true) }
+      syncNotification(force = true)
     }
   }
 
   fun selectAndPlayTrack(track: SpatialTrack) {
+    loadedTrackId = track.id
     _uiState.update {
       it.copy(
         activeTrack = track,
@@ -219,6 +280,7 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
       )
     }
     audioPlayer.playTrack(track, 0L)
+    syncNotification(force = true)
   }
 
   fun playAllFiltered() {
@@ -413,13 +475,21 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     viewModelScope.launch { prefsRepo.saveShowSpatialScene(show) }
   }
 
+  fun setAppInBackground(inBackground: Boolean) {
+    isAppInBackground = inBackground
+    audioPlayer.setAppInBackground(inBackground)
+  }
+
   fun inspectTrack(track: SpatialTrack?) {
     _uiState.update { it.copy(inspectedTrack = track) }
   }
 
   fun seekTo(positionMs: Long) {
-    _uiState.update { it.copy(positionMs = positionMs.coerceIn(0L, it.durationMs)) }
-    audioPlayer.seekTo(positionMs)
+    val dur = _uiState.value.durationMs.coerceAtLeast(1L)
+    val clamped = positionMs.coerceIn(0L, dur)
+    _uiState.update { it.copy(positionMs = clamped) }
+    audioPlayer.seekTo(clamped)
+    syncNotification(force = true)
   }
 
   fun setDomeCameraMode(mode: DomeCameraMode) {
@@ -651,8 +721,30 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     } ?: ByteArray(0)
   }
 
+  private fun syncNotification(force: Boolean) {
+    val state = _uiState.value
+    val now = SystemClock.elapsedRealtime()
+    val stateChanged =
+      state.isPlaying != lastNotifPlaying || state.activeTrack.id != lastNotifTrackId
+    val minIntervalMs = if (isAppInBackground) 8_000L else 4_000L
+    if (!force && !stateChanged && now - lastNotifSyncMs < minIntervalMs) return
+    if (!state.isPlaying && lastNotifTrackId == null && !force) return
+    lastNotifSyncMs = now
+    lastNotifPlaying = state.isPlaying
+    lastNotifTrackId = state.activeTrack.id
+    PlaybackNotificationService.sync(
+      context = getApplication(),
+      track = state.activeTrack,
+      isPlaying = state.isPlaying,
+      positionMs = state.positionMs,
+      durationMs = state.durationMs,
+    )
+  }
+
   override fun onCleared() {
     super.onCleared()
+    PlaybackControlBridge.listener = null
+    PlaybackNotificationService.stopService(getApplication())
     headTracker.stop()
     audioPlayer.release()
   }

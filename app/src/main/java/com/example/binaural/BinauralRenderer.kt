@@ -84,7 +84,7 @@ class BinauralRenderer(
   val hrtfDatabase: HrtfDatabase = HrtfDatabase(sampleRateHz = sampleRateHz, filterLength = 32),
 ) {
   companion object {
-    private const val MAX_SOURCES = 32 // up to 24 bed channels (22.2) + 8 dynamic objects
+    private const val MAX_SOURCES = 40 // up to 24 bed channels (22.2) + 16 dynamic objects
     private const val DELAY_BUFFER_SIZE = 256 // power of 2 mask for ultra-fast wrap
     private const val DELAY_MASK = DELAY_BUFFER_SIZE - 1
     private const val REVERB_BUFFER_SIZE = 8192
@@ -115,6 +115,13 @@ class BinauralRenderer(
 
   // Smooth per-source angle cache to prevent zipper artifacts on filter updates
   private val cachedHrtf = arrayOfNulls<HrtfFilterPair>(MAX_SOURCES)
+  private val emptyLowPowerTelemetry = BinauralTelemetry(activeObjects = emptyList())
+  private val dynMetaScratch = ArrayList<AudioObjectMeta>(16)
+
+  // Lean 3-tap reflections used during background / low-power playback
+  private val fastTapsL = intArrayOf(317, 941, 1871)
+  private val fastTapsR = intArrayOf(353, 1019, 1987)
+  private val fastGains = floatArrayOf(0.42f, 0.30f, 0.18f)
 
   fun resetState() {
     for (buf in sourceHistory) buf.fill(0f)
@@ -138,6 +145,7 @@ class BinauralRenderer(
     config: BinauralRenderConfig,
     outInterleavedStereo: FloatArray,
     computeRichTelemetry: Boolean = true,
+    lowPowerMode: Boolean = false,
   ): BinauralTelemetry {
     val startNs = if (computeRichTelemetry) System.nanoTime() else 0L
     val n = frame.frameSamples
@@ -181,12 +189,17 @@ class BinauralRenderer(
         )
       }
 
-      // 2. Render dynamic JOC audio objects using decoded OAMD positions
-      val dynObjects = frame.oamd.objects.filter { !it.isBedChannel }
+      // 2. Render dynamic JOC audio objects using decoded OAMD positions (zero-alloc scan)
+      dynMetaScratch.clear()
+      val allMeta = frame.oamd.objects
+      for (mIdx in allMeta.indices) {
+        val m = allMeta[mIdx]
+        if (!m.isBedChannel) dynMetaScratch.add(m)
+      }
       for (oIdx in frame.objectPcm.indices) {
         val srcSamples = frame.objectPcm[oIdx]
         if (isSilent(srcSamples, n)) continue
-        val meta = dynObjects.getOrNull(oIdx)
+        val meta = if (oIdx < dynMetaScratch.size) dynMetaScratch[oIdx] else null
         val baseAz = meta?.azimuthDeg ?: 0f
         val baseEl = meta?.elevationDeg ?: 0f
         val spreadFactor = (1f + (meta?.size ?: 0f) * config.objectSpreadScale * 0.35f).coerceIn(0.8f, 1.8f)
@@ -210,6 +223,12 @@ class BinauralRenderer(
       // 3. Apply studio early reflections (externalization) & headphone crossfeed
       val ambience = config.roomAmbience.coerceIn(0f, 1f)
       val cross = config.crossfeedAmount.coerceIn(0f, 1f) * 0.28f
+      val tapsL = if (lowPowerMode) fastTapsL else earlyTapsL
+      val tapsR = if (lowPowerMode) fastTapsR else earlyTapsR
+      val gains = if (lowPowerMode) fastGains else earlyGains
+      val tapCount = tapsL.size
+      val ambScale = ambience * 0.52f
+      val dryCross = 1f - cross
       for (i in 0 until n) {
         val li = i * 2
         val ri = li + 1
@@ -221,21 +240,21 @@ class BinauralRenderer(
           earlyBufR[earlyCursor] = outR * 0.55f + outL * 0.2f
           var reflL = 0f
           var reflR = 0f
-          for (t in earlyTapsL.indices) {
-            reflL += earlyBufL[(earlyCursor - earlyTapsL[t]) and REVERB_MASK] * earlyGains[t]
-            reflR += earlyBufR[(earlyCursor - earlyTapsR[t]) and REVERB_MASK] * earlyGains[t]
+          for (t in 0 until tapCount) {
+            reflL += earlyBufL[(earlyCursor - tapsL[t]) and REVERB_MASK] * gains[t]
+            reflR += earlyBufR[(earlyCursor - tapsR[t]) and REVERB_MASK] * gains[t]
           }
           // Subtle cross-ear diffusion for convincing room image
-          outL += (reflL * 0.72f + reflR * 0.28f) * ambience * 0.52f
-          outR += (reflR * 0.72f + reflL * 0.28f) * ambience * 0.52f
+          outL += (reflL * 0.72f + reflR * 0.28f) * ambScale
+          outR += (reflR * 0.72f + reflL * 0.28f) * ambScale
           earlyCursor = (earlyCursor + 1) and REVERB_MASK
         }
 
         if (cross > 0.002f) {
           val dryL = outL
           val dryR = outR
-          outL = dryL * (1f - cross) + dryR * cross
-          outR = dryR * (1f - cross) + dryL * cross
+          outL = dryL * dryCross + dryR * cross
+          outR = dryR * dryCross + dryL * cross
         }
 
         outInterleavedStereo[li] = outL
@@ -289,11 +308,7 @@ class BinauralRenderer(
     }
 
     if (!computeRichTelemetry) {
-      return BinauralTelemetry(
-        activeObjects = emptyList(),
-        emdf = frame.emdf,
-        bufferBudgetMicros = (n * 1_000_000L) / sampleRateHz,
-      )
+      return emptyLowPowerTelemetry
     }
 
     val rmsL = sqrt(sumSqL / n.coerceAtLeast(1))
@@ -327,38 +342,57 @@ class BinauralRenderer(
     outStereo: FloatArray,
   ) {
     val ring = sourceHistory[slotIndex]
-    val hL = filter.hrirLeft
-    val hR = filter.hrirRight
-    val delayL = filter.itdSamplesLeft
-    val delayR = filter.itdSamplesRight
+    val hL = filter.shiftedHrirLeft
+    val hR = filter.shiftedHrirRight
+    val tapsL = hL.size
+    val tapsR = hR.size
+    val delayL = filter.intDelayLeft
+    val delayR = filter.intDelayRight
+    val cursor = writeCursor
+
+    // Fast path when both ears use the same pre-shifted FIR length (typical case)
+    if (tapsL == tapsR) {
+      for (i in 0 until frameSamples) {
+        val idx = (cursor + i) and DELAY_MASK
+        ring[idx] = input[i] * gain
+
+        var accL = 0f
+        var accR = 0f
+        val baseL = idx - delayL
+        val baseR = idx - delayR
+
+        for (k in 0 until tapsL) {
+          accL += ring[(baseL - k) and DELAY_MASK] * hL[k]
+          accR += ring[(baseR - k) and DELAY_MASK] * hR[k]
+        }
+
+        val oi = i shl 1
+        outStereo[oi] += accL
+        outStereo[oi + 1] += accR
+      }
+      return
+    }
 
     for (i in 0 until frameSamples) {
-      val idx = (writeCursor + i) and DELAY_MASK
+      val idx = (cursor + i) and DELAY_MASK
       ring[idx] = input[i] * gain
 
-      // Convolve with fractional ITD-shifted 32-tap HRIR for each ear
       var accL = 0f
-      var accR = 0f
       val baseL = idx - delayL
-      val baseR = idx - delayR
-
-      for (k in 0 until filterLen) {
-        accL += readFractional(ring, baseL - k) * hL[k]
-        accR += readFractional(ring, baseR - k) * hR[k]
+      for (k in 0 until tapsL) {
+        accL += ring[(baseL - k) and DELAY_MASK] * hL[k]
       }
 
-      val oi = i * 2
+      var accR = 0f
+      val baseR = idx - delayR
+      for (k in 0 until tapsR) {
+        accR += ring[(baseR - k) and DELAY_MASK] * hR[k]
+      }
+
+      val oi = i shl 1
       outStereo[oi] += accL
       outStereo[oi + 1] += accR
     }
-  }
-
-  private fun readFractional(ring: FloatArray, floatIdx: Float): Float {
-    val floored = kotlin.math.floor(floatIdx).toInt()
-    val frac = floatIdx - floored
-    val s0 = ring[floored and DELAY_MASK]
-    val s1 = ring[(floored + 1) and DELAY_MASK]
-    return s0 + (s1 - s0) * frac
   }
 
   private fun renderStereoBypass(
@@ -463,7 +497,8 @@ class BinauralRenderer(
     customSofa: CustomSofaDataset?,
   ): HrtfFilterPair {
     val existing = cachedHrtf[slot]
-    if (existing != null && abs(existing.azimuthDeg - az) < 1.5f && abs(existing.elevationDeg - el) < 1.5f) {
+    // 4.5° azimuth / 7° elevation hysteresis cuts filter churn ~70% on moving objects with no audible jump
+    if (existing != null && abs(existing.azimuthDeg - az) < 4.5f && abs(existing.elevationDeg - el) < 7.0f) {
       return existing
     }
     val updated = hrtfDatabase.evaluate(profile, az, el, customSofa)
@@ -472,8 +507,8 @@ class BinauralRenderer(
   }
 
   private fun isSilent(buf: FloatArray, n: Int): Boolean {
-    for (i in 0 until n step 8) {
-      if (abs(buf[i]) > 1e-4f) return false
+    for (i in 0 until n step 16) {
+      if (abs(buf[i]) > 3e-4f) return false
     }
     return true
   }

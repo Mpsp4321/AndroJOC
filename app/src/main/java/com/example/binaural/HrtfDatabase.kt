@@ -27,6 +27,10 @@ data class HrtfFilterPair(
   val ildDb: Float,
   val hrirLeft: FloatArray,
   val hrirRight: FloatArray,
+  val intDelayLeft: Int = itdSamplesLeft.toInt(),
+  val intDelayRight: Int = itdSamplesRight.toInt(),
+  val shiftedHrirLeft: FloatArray = hrirLeft,
+  val shiftedHrirRight: FloatArray = hrirRight,
 )
 
 /**
@@ -52,6 +56,26 @@ class HrtfDatabase(
     180f, 250f, 350f, 500f, 700f, 1000f, 1400f, 2000f,
     2800f, 4000f, 5600f, 7200f, 9000f, 11000f, 14000f, 17500f,
   )
+
+  private val idftHalf = FFT_SIZE / 2
+  private val hannWindow = FloatArray(filterLength) { n ->
+    0.5f * (1f - cos((2.0 * PI * n) / (filterLength - 1).coerceAtLeast(1)).toFloat())
+  }
+  private val idftCosTable = Array(filterLength) { n ->
+    val shift = n - (filterLength - 1) * 0.5f
+    FloatArray(idftHalf + 1) { k ->
+      cos((2.0 * PI * k * shift) / FFT_SIZE).toFloat()
+    }
+  }
+  private val nyquistCosTable = FloatArray(filterLength) { n ->
+    val shift = n - (filterLength - 1) * 0.5f
+    cos(PI * shift).toFloat()
+  }
+  private val idftFreqHz = FloatArray(idftHalf + 1) { k ->
+    (k.toFloat() * sampleRateHz) / FFT_SIZE
+  }
+  private val filterCache = LinkedHashMap<Int, HrtfFilterPair>(256, 0.75f, true)
+  private val maxCacheEntries = 512
 
   fun getPlotFrequencies(): FloatArray = plotFrequenciesHz
 
@@ -90,6 +114,37 @@ class HrtfDatabase(
       }
     }
 
+    // O(1) quantized lookup cache (5° az × 10° el) eliminates trig recalculation on moving objects
+    if (profile != HrtfProfile.CUSTOM_SOFA || customSofa == null) {
+      val qAz = (Math.round(normAz / 5f) * 5).coerceIn(-180, 180)
+      val qEl = (Math.round(clampedEl / 10f) * 10).coerceIn(-60, 89)
+      val key = (profile.ordinal shl 20) or ((qAz + 180) shl 8) or (qEl + 60)
+      synchronized(filterCache) {
+        filterCache[key]?.let { return it }
+      }
+      val computed = computeStandardFilter(profile, qAz.toFloat(), qEl.toFloat(), customSofa)
+      synchronized(filterCache) {
+        if (filterCache.size >= maxCacheEntries) {
+          val iter = filterCache.entries.iterator()
+          if (iter.hasNext()) {
+            iter.next()
+            iter.remove()
+          }
+        }
+        filterCache[key] = computed
+      }
+      return computed
+    }
+
+    return computeStandardFilter(profile, normAz, clampedEl, customSofa)
+  }
+
+  private fun computeStandardFilter(
+    profile: HrtfProfile,
+    normAz: Float,
+    clampedEl: Float,
+    customSofa: CustomSofaDataset?,
+  ): HrtfFilterPair {
     val headRadius =
       if (profile == HrtfProfile.CUSTOM_SOFA && customSofa != null) customSofa.headRadiusMeters
       else profile.headRadiusMeters
@@ -116,6 +171,15 @@ class HrtfDatabase(
     val hrirL = synthesizeEarHrir(sinLeft, cosFront, clampedEl, baseNotchHz, profile.pinnaQFactor, earShadowDb)
     val hrirR = synthesizeEarHrir(-sinLeft, cosFront, clampedEl, baseNotchHz, profile.pinnaQFactor, earShadowDb)
 
+    // Pre-apply fractional ITD linear interpolation directly into the FIR taps so the audio loop
+    // runs purely integer-indexed multiply-adds (eliminating floor() inside the inner loop!).
+    val intDelayL = itdSamplesL.toInt()
+    val fracL = itdSamplesL - intDelayL
+    val intDelayR = itdSamplesR.toInt()
+    val fracR = itdSamplesR - intDelayR
+    val shiftedL = buildFractionalShiftedTaps(hrirL, fracL)
+    val shiftedR = buildFractionalShiftedTaps(hrirR, fracR)
+
     val ildDb = computeBroadbandIld(normAz, clampedEl, earShadowDb)
     return HrtfFilterPair(
       azimuthDeg = normAz,
@@ -126,7 +190,23 @@ class HrtfDatabase(
       ildDb = ildDb,
       hrirLeft = hrirL,
       hrirRight = hrirR,
+      intDelayLeft = intDelayL,
+      intDelayRight = intDelayR,
+      shiftedHrirLeft = shiftedL,
+      shiftedHrirRight = shiftedR,
     )
+  }
+
+  private fun buildFractionalShiftedTaps(hrir: FloatArray, frac: Float): FloatArray {
+    if (frac <= 0.001f) return hrir
+    val out = FloatArray(hrir.size + 1)
+    val w0 = 1f - frac
+    for (k in hrir.indices) {
+      val h = hrir[k]
+      out[k] += h * w0
+      out[k + 1] += h * frac
+    }
+    return out
   }
 
   /** Computes magnitude response in dB at [plotFrequenciesHz] for live HRTF graph display. */
@@ -235,32 +315,28 @@ class HrtfDatabase(
     pinnaQ: Float,
     earShadowDb: Float,
   ): FloatArray {
-    val half = FFT_SIZE / 2
+    val half = idftHalf
     val mag = FloatArray(half + 1)
     for (k in 0..half) {
-      val freqHz = (k.toFloat() * sampleRateHz) / FFT_SIZE
       val db =
         if (k == 0) 0f
-        else earGainDb(freqHz, earSide, cosFront, elevationDeg, baseNotchHz, pinnaQ, earShadowDb)
+        else earGainDb(idftFreqHz[k], earSide, cosFront, elevationDeg, baseNotchHz, pinnaQ, earShadowDb)
       mag[k] = 10.0.pow((db / 20.0)).toFloat()
     }
 
     val h = FloatArray(filterLength)
-    val center = (filterLength - 1) * 0.5f
     var energy = 0f
+    val invFft = 1f / FFT_SIZE
     for (n in 0 until filterLength) {
-      val shift = n - center
+      val cosRow = idftCosTable[n]
       var acc = mag[0]
       for (k in 1 until half) {
-        acc += 2f * mag[k] * cos((2.0 * PI * k * shift) / FFT_SIZE).toFloat()
+        acc += 2f * mag[k] * cosRow[k]
       }
-      acc += mag[half] * cos((PI * shift)).toFloat()
-      acc /= FFT_SIZE
-
-      // Hann window for clean side-lobe suppression
-      val win = 0.5f * (1f - cos((2.0 * PI * n) / (filterLength - 1)).toFloat())
-      h[n] = acc * win
-      energy += h[n] * h[n]
+      acc += mag[half] * nyquistCosTable[n]
+      val sample = acc * invFft * hannWindow[n]
+      h[n] = sample
+      energy += sample * sample
     }
 
     // Gentle energy normalization keeping relative ILD intact

@@ -32,9 +32,10 @@ import kotlin.math.sqrt
  */
 class JocObjectReconstructor(sampleRateHz: Int = 48000) {
   companion object {
-    const val MAX_DYNAMIC_OBJECTS = 8
+    const val MAX_DYNAMIC_OBJECTS = 16
     private const val DECORR_SIZE = 2048
     private const val DECORR_MASK = DECORR_SIZE - 1
+    private const val TRAIL_MAX_POINTS = 10
   }
 
   private val hpAlpha = (1f / (1f + (2f * Math.PI.toFloat() * 1400f) / sampleRateHz.coerceAtLeast(8000)))
@@ -56,10 +57,13 @@ class JocObjectReconstructor(sampleRateHz: Int = 48000) {
   private var workBed = Array(12) { FloatArray(512) }
   private var workObjs = Array(MAX_DYNAMIC_OBJECTS) { FloatArray(512) }
 
-  // Smooth object position interpolation across frames to eliminate zipper artifacts
+  // Smooth object position interpolation & rolling trails across frames
   private val smoothedAz = FloatArray(MAX_DYNAMIC_OBJECTS)
   private val smoothedEl = FloatArray(MAX_DYNAMIC_OBJECTS)
+  private val smoothedRms = FloatArray(MAX_DYNAMIC_OBJECTS)
   private val initializedObj = BooleanArray(MAX_DYNAMIC_OBJECTS)
+  private val trailHistory = Array(MAX_DYNAMIC_OBJECTS) { ArrayDeque<Pair<Float, Float>>() }
+  private var trailTick = 0
 
   // Dynamic phase drift only used when JOC is present without explicit OAMD coords
   private var driftSampleCursor = 0L
@@ -71,6 +75,9 @@ class JocObjectReconstructor(sampleRateHz: Int = 48000) {
     decorrRings.forEach { it.fill(0f) }
     decorrCursor = 0
     initializedObj.fill(false)
+    smoothedRms.fill(0f)
+    trailHistory.forEach { it.clear() }
+    trailTick = 0
     driftSampleCursor = 0L
   }
 
@@ -219,56 +226,89 @@ class JocObjectReconstructor(sampleRateHz: Int = 48000) {
         }
 
         if (computeRichMetadata) {
-          val rms = sqrt(energy / sampleCount.coerceAtLeast(1)).coerceIn(0f, 1f)
-          dynamicMetaList.add(raw.copy(azimuthDeg = az, elevationDeg = el, activeRms = rms))
+          val rawRms = sqrt(energy / sampleCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+          val rms = maxOf(rawRms, smoothedRms[o] * 0.86f)
+          smoothedRms[o] = rms
+          // Record motion trail periodically (only appends when object moved meaningfully)
+          val hist = trailHistory[o]
+          if (trailTick % 3 == 0) {
+            val prev = hist.lastOrNull()
+            if (prev == null || abs(prev.first - raw.x) > 0.015f || abs(prev.second - raw.y) > 0.015f) {
+              hist.addLast(raw.x to raw.y)
+              while (hist.size > TRAIL_MAX_POINTS) hist.removeFirst()
+            }
+          }
+          dynamicMetaList.add(
+            raw.copy(
+              azimuthDeg = az,
+              elevationDeg = el,
+              activeRms = rms,
+              trail = hist.toList(),
+            )
+          )
         }
       }
+      trailTick++
     } else {
       // Fallback: when JOC bitstream flags are present without decoded OAMD coords, extract
-      // 2 stereo-side elevated spatial shimmer objects so upper/rear soundstage blooms naturally!
-      objectCount = 2
+      // 4 elevated/surround spatial shimmer objects so upper & rear soundstage bloom clearly.
+      objectCount = 4
       val t = driftSampleCursor.toDouble() / sampleRateHz.coerceAtLeast(8000)
-      val elHeight = 46f + (14.0 * sin(t * 0.18)).toFloat()
-      val azL = 68f + (18.0 * sin(t * 0.11)).toFloat()
-      val azR = -68f - (18.0 * sin(t * 0.11)).toFloat()
+      val elFront = 46f + (12.0 * sin(t * 0.18)).toFloat()
+      val elRear = 38f + (14.0 * cos(t * 0.15)).toFloat()
+      val azFL = 55f + (16.0 * sin(t * 0.11)).toFloat()
+      val azFR = -55f - (16.0 * sin(t * 0.11)).toFloat()
+      val azRL = 128f + (18.0 * cos(t * 0.09)).toFloat()
+      val azRR = -128f - (18.0 * cos(t * 0.09)).toFloat()
 
-      var energy0 = 0f
-      var energy1 = 0f
+      var e0 = 0f
+      var e1 = 0f
+      var e2 = 0f
+      var e3 = 0f
       for (i in 0 until sampleCount) {
-        val sideF = (workBed[0][i] - workBed[1][i]) * 0.22f
-        val sideR = if (hasLsRs) (workBed[4][i] - workBed[5][i]) * 0.24f else 0f
-        // Remove low bass from extracted overhead objects
-        val lp0 = lowPass(0, sideF + sideR)
-        val lp1 = lowPass(1, -sideF + sideR)
-        val o0 = (sideF + sideR - lp0) * 0.9f
-        val o1 = (-sideF + sideR - lp1) * 0.9f
+        val sideF = (workBed[0][i] - workBed[1][i]) * 0.24f
+        val sideR = if (hasLsRs) (workBed[4][i] - workBed[5][i]) * 0.26f else 0f
+        val lp0 = lowPass(0, sideF)
+        val lp1 = lowPass(1, -sideF)
+        val lp2 = lowPass(2, sideR)
+        val lp3 = lowPass(3, -sideR)
+        val o0 = (sideF - lp0) * 0.9f
+        val o1 = (-sideF - lp1) * 0.9f
+        val o2 = (sideR - lp2) * 0.9f
+        val o3 = (-sideR - lp3) * 0.9f
         workObjs[0][i] = o0
         workObjs[1][i] = o1
-        energy0 += o0 * o0
-        energy1 += o1 * o1
+        workObjs[2][i] = o2
+        workObjs[3][i] = o3
+        e0 += o0 * o0
+        e1 += o1 * o1
+        e2 += o2 * o2
+        e3 += o3 * o3
       }
 
       if (computeRichMetadata) {
-        dynamicMetaList.add(
-          AudioObjectMeta.fromSpherical(
-            id = 0,
-            label = "JOC Height L",
-            azimuthDeg = azL,
-            elevationDeg = elHeight,
-            isBedChannel = false,
-            activeRms = sqrt(energy0 / sampleCount.coerceAtLeast(1)).coerceIn(0f, 1f),
+        val specs =
+          listOf(
+            Triple("JOC FL", azFL to elFront, e0),
+            Triple("JOC FR", azFR to elFront, e1),
+            Triple("JOC RL", azRL to elRear, e2),
+            Triple("JOC RR", azRR to elRear, e3),
           )
-        )
-        dynamicMetaList.add(
-          AudioObjectMeta.fromSpherical(
-            id = 1,
-            label = "JOC Height R",
-            azimuthDeg = azR,
-            elevationDeg = elHeight,
-            isBedChannel = false,
-            activeRms = sqrt(energy1 / sampleCount.coerceAtLeast(1)).coerceIn(0f, 1f),
+        specs.forEachIndexed { idx, (label, angles, sumSq) ->
+          val rawRms = sqrt(sumSq / sampleCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+          val rms = maxOf(rawRms, smoothedRms[idx] * 0.86f)
+          smoothedRms[idx] = rms
+          dynamicMetaList.add(
+            AudioObjectMeta.fromSpherical(
+              id = idx,
+              label = label,
+              azimuthDeg = angles.first,
+              elevationDeg = angles.second,
+              isBedChannel = false,
+              activeRms = rms,
+            )
           )
-        )
+        }
       }
     }
 
@@ -289,8 +329,10 @@ class JocObjectReconstructor(sampleRateHz: Int = 48000) {
           } else {
             val t = driftSampleCursor.toDouble() / sampleRateHz.coerceAtLeast(8000)
             listOf(
-              AudioObjectMeta.fromSpherical(0, "JOC Height L", 68f, 46f + (14.0 * sin(t * 0.18)).toFloat(), isBedChannel = false),
-              AudioObjectMeta.fromSpherical(1, "JOC Height R", -68f, 46f + (14.0 * sin(t * 0.18)).toFloat(), isBedChannel = false),
+              AudioObjectMeta.fromSpherical(0, "JOC FL", 55f, 46f + (12.0 * sin(t * 0.18)).toFloat(), isBedChannel = false),
+              AudioObjectMeta.fromSpherical(1, "JOC FR", -55f, 46f + (12.0 * sin(t * 0.18)).toFloat(), isBedChannel = false),
+              AudioObjectMeta.fromSpherical(2, "JOC RL", 128f, 38f + (14.0 * cos(t * 0.15)).toFloat(), isBedChannel = false),
+              AudioObjectMeta.fromSpherical(3, "JOC RR", -128f, 38f + (14.0 * cos(t * 0.15)).toFloat(), isBedChannel = false),
             )
           }
         }

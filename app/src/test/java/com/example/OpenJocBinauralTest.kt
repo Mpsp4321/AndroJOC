@@ -252,6 +252,77 @@ class OpenJocBinauralTest {
     }
     assertEquals("All 40 real frames must expose OAMD via bit-aligned scan", 40, framesWithOamd)
     assertEquals("All 40 real frames must flag JOC via container length", 40, framesWithJoc)
+
+    // 4. Verify real dynamic Atmos object positions (15 objects) later in the track (frames 500, 1000, 2000)
+    val checkFrames = listOf(500, 1000, 2000)
+    val posSnapshots = mutableListOf<List<Pair<Float, Float>>>()
+    java.io.RandomAccessFile(sampleFile, "r").use { raf ->
+      for (idx in checkFrames) {
+        raf.seek(2169565L + idx.toLong() * 3072L)
+        val buf = ByteArray(3072)
+        raf.readFully(buf)
+        val parsed = EmdfOamdParser.parseEac3Frame(buf, 3072, ptsUs = idx * 32_000L, frameIndex = idx.toLong())
+        assertTrue("Frame $idx must expose OAMD", parsed.hasOamdPayload)
+        assertEquals("Frame $idx must decode 15 real OAMD dynamic objects", 15, parsed.dynamicObjects.size)
+        parsed.dynamicObjects.forEach { obj ->
+          assertTrue(obj.azimuthDeg.isFinite() && obj.elevationDeg.isFinite())
+        }
+        val overheadCount = parsed.dynamicObjects.count { it.elevationDeg >= 35f }
+        assertTrue("Frame $idx must include elevated/ceiling objects, got $overheadCount", overheadCount >= 2)
+        posSnapshots += parsed.dynamicObjects.map { it.azimuthDeg to it.elevationDeg }
+      }
+    }
+    val hasMotion =
+      posSnapshots[0].indices.any { i ->
+        abs(posSnapshots[0][i].first - posSnapshots[1][i].first) > 1f ||
+          abs(posSnapshots[0][i].second - posSnapshots[1][i].second) > 1f ||
+          abs(posSnapshots[1][i].first - posSnapshots[2][i].first) > 1f ||
+          abs(posSnapshots[1][i].second - posSnapshots[2][i].second) > 1f
+      }
+    assertTrue("Expected dynamic Atmos objects to move across frames 500/1000/2000", hasMotion)
+  }
+
+  @Test
+  fun jocReconstructor_supports15ObjectsAnd4ObjectFallback() {
+    val reconstructor = JocObjectReconstructor(sampleRateHz = 48000)
+    val n = 512
+    val core = Array(6) { FloatArray(n) }
+    for (i in 0 until n) {
+      val s = (sin(2.0 * Math.PI * 1200.0 * i / 48000.0) * 0.35).toFloat()
+      core[0][i] = s
+      core[1][i] = -s * 0.8f
+      core[2][i] = s * 0.4f
+      core[4][i] = s * 0.6f
+      core[5][i] = -s * 0.6f
+    }
+    val fifteenObjs =
+      List(15) { i ->
+        val az = -150f + i * 21f
+        val el = if (i % 3 == 0) 55f else 0f
+        AudioObjectMeta.fromSpherical(i, "O${i + 1}", az, el, isBedChannel = false)
+      }
+    val oamd15 =
+      TimedOamdFrame(
+        ptsUs = 0L,
+        frameIndex = 0L,
+        emdfCount = 1,
+        hasOamdPayload = true,
+        hasJocPayload = true,
+        jocObjectCount = 15,
+        jocNumDmxChannels = 5,
+        bedChannelCount = 6,
+        dynamicObjects = fifteenObjs,
+      )
+    val decoded15 = reconstructor.reconstructFrame(core, 6, n, 48000, oamd15, true, true, 0L)
+    assertEquals("Reconstructor must retain all 15 dynamic objects", 15, decoded15.objectPcm.size)
+    assertEquals(15, decoded15.oamd.dynamicObjectCount)
+    assertEquals(15, decoded15.oamd.objects.count { !it.isBedChannel })
+
+    // Without OAMD metadata, fallback must expose 4 elevated/surround spatial objects (not 2)
+    val decodedFallback = reconstructor.reconstructFrame(core, 6, n, 48000, null, true, true, 1L)
+    assertEquals("Fallback mode must synthesize 4 virtual spatial objects", 4, decodedFallback.objectPcm.size)
+    assertEquals(4, decodedFallback.oamd.dynamicObjectCount)
+    assertEquals(4, decodedFallback.oamd.objects.count { !it.isBedChannel })
   }
 
   @Test
