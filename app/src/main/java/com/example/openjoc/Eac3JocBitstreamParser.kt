@@ -83,12 +83,24 @@ object Eac3JocBitstreamParser {
       return analyzeWaveOrAdm(fileName, bytes, totalFileSizeBytes)
     }
 
-    // 2. ISO-BMFF (MP4 / M4A / MOV) check
+    // 2. ISO-BMFF (MP4 / M4A / MOV) check — Dolby E-AC-3 / AC-3 first, then ALAC / HE-AAC / AAC-LC / Opus
     if (bytes.asciiEquals(4, "ftyp")) {
+      if (
+        bytes.containsAscii("ec-3") ||
+        bytes.containsAscii("dec3") ||
+        bytes.containsAscii("ac-3") ||
+        bytes.containsAscii("dac3")
+      ) {
+        return analyzeIsoBmff(fileName, bytes, totalFileSizeBytes)
+      }
+      UniversalFormatParser.analyzeOrNull(fileName, bytes, totalFileSizeBytes)?.let { return it }
       return analyzeIsoBmff(fileName, bytes, totalFileSizeBytes)
     }
 
-    // 3. Raw E-AC-3 / AC-3 syncword scan
+    // 3. Universal formats: FLAC, Opus, Ogg Vorbis, MP3, ADTS AAC-LC/HE-AAC
+    UniversalFormatParser.analyzeOrNull(fileName, bytes, totalFileSizeBytes)?.let { return it }
+
+    // 4. Raw E-AC-3 / AC-3 syncword scan
     val eac3Report = analyzeRawEac3(fileName, bytes, totalFileSizeBytes)
     if (eac3Report.syncFramesScanned > 0) {
       return eac3Report
@@ -176,28 +188,49 @@ object Eac3JocBitstreamParser {
             dialnorm = if (rawDialnorm == 0) -31 else -rawDialnorm
           }
 
-          // Scan inside this frame for in-band EMDF container syncword 0x5838
+          // Scan inside this frame for bit-aligned or byte-aligned EMDF container (0x5838 + container_length(16))
           val frameEnd = (offset + frameSizeBytes).coerceAtMost(bytes.size)
-          var j = offset + 6
-          while (j + 5 < frameEnd) {
-            if ((bytes[j].toInt() and 0xFF) == 0x58 && (bytes[j + 1].toInt() and 0xFF) == 0x38) {
-              emdfFound++
-              val payloadId = (bytes[j + 4].toInt() and 0xFF) ushr 3
-              // ETSI TS 103 420: EMDF payload IDs commonly carry OAMD (11) & JOC (14/15)
-              when (payloadId) {
-                11 -> oamdFound++
-                14, 15 -> jocFound++
-                else -> {
-                  // Check secondary heuristic for JOC extension marker
-                  if ((bytes[j + 2].toInt() and 0xFF) in 1..64) {
-                    jocFound++
+          val frameEndBit = frameEnd * 8
+          var j = offset + 4
+          while (j + 7 < frameEnd) {
+            val w24 = ((bytes[j].toInt() and 0xFF) shl 16) or
+              ((bytes[j + 1].toInt() and 0xFF) shl 8) or
+              (bytes[j + 2].toInt() and 0xFF)
+            var matchedEndBit = -1
+            for (sh in 0..7) {
+              if (((w24 ushr (8 - sh)) and 0xFFFF) != 0x5838) continue
+              val afterSyncBit = j * 8 + sh + 16
+              if (afterSyncBit + 32 > frameEndBit) continue
+              val b0 = (bytes[j + 2].toInt() and 0xFF)
+              val b1 = (bytes[j + 3].toInt() and 0xFF)
+              val b2 = (bytes[j + 4].toInt() and 0xFF)
+              val b3 = (bytes[j + 5].toInt() and 0xFF)
+              val b4 = if (j + 6 < frameEnd) (bytes[j + 6].toInt() and 0xFF) else 0
+              val next32 = (((b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3) shl sh) or
+                (if (sh > 0) (b4 ushr (8 - sh)) else 0)
+              val containerLen = (next32 ushr 16) and 0xFFFF
+              val emdfVersion = (next32 ushr 14) and 0x03
+              val payloadId = (next32 ushr 6) and 0x1F
+              val containerEndBit = afterSyncBit + 16 + containerLen * 8
+              if (
+                emdfVersion <= 1 &&
+                containerLen in 8..2048 &&
+                containerEndBit <= frameEndBit &&
+                (payloadId == 11 || payloadId == 14 || payloadId == 15)
+              ) {
+                emdfFound++
+                when (payloadId) {
+                  11 -> {
+                    oamdFound++
+                    if (containerLen >= 100) jocFound++
                   }
+                  14, 15 -> jocFound++
                 }
+                matchedEndBit = containerEndBit
+                break
               }
-              j += 4
-            } else {
-              j++
             }
+            j = if (matchedEndBit > j * 8) (matchedEndBit ushr 3).coerceAtLeast(j + 4) else j + 1
           }
 
           offset += frameSizeBytes
@@ -284,40 +317,68 @@ object Eac3JocBitstreamParser {
     var dec3Acmod = 7
     var dec3Lfe = true
 
+    var dec3ComplexityIndex = 0
     val dec3Idx = bytes.indexOfAscii("dec3")
-    if (dec3Idx != -1 && dec3Idx + 10 < bytes.size) {
-      val br = BitReader(bytes, dec3Idx + 4, bytes.size)
+    if (dec3Idx != -1 && dec3Idx + 10 <= bytes.size) {
+      val dec3BoxEnd =
+        if (dec3Idx >= 4) {
+          val boxSize = ByteBuffer.wrap(bytes, dec3Idx - 4, 4).order(ByteOrder.BIG_ENDIAN).int
+          if (boxSize in 12..1024 && dec3Idx - 4 + boxSize <= bytes.size) {
+            dec3Idx - 4 + boxSize
+          } else {
+            bytes.size
+          }
+        } else {
+          bytes.size
+        }
+      val br = BitReader(bytes, dec3Idx + 4, dec3BoxEnd)
       val dataRate = br.readBits(13) // kbps in ETSI TS 102 366 Annex F
       val numIndSub = br.readBits(3)
       if (dataRate in 32..6144) dec3BitrateKbps = dataRate
-      if (numIndSub >= 0 && br.remainingBits() >= 24) {
+      for (sub in 0..numIndSub) {
+        if (br.remainingBits() < 24) break
         val fscod = br.readBits(2)
-        dec3Bsid = br.readBits(5)
+        val subBsid = br.readBits(5)
         br.skipBits(1) // reserved
         br.skipBits(1) // asvc
         br.skipBits(3) // bsmod
-        dec3Acmod = br.readBits(3)
-        dec3Lfe = br.readBits(1) == 1
+        val subAcmod = br.readBits(3)
+        val subLfe = br.readBits(1) == 1
         br.skipBits(3) // reserved
         val numDepSub = br.readBits(4)
         if (numDepSub > 0) br.skipBits(9) else br.skipBits(1)
-        // Dolby Atmos E-AC-3 JOC: flag_ec3_joc + complexity_index_type_a appended in dec3
-        if (br.remainingBits() >= 16) {
-          val flagJoc = br.readBits(1)
-          val complexityIndex = br.readBits(7)
-          if (flagJoc == 1 || complexityIndex in 1..16) {
-            hasJocMarker = true
-          }
+        if (sub == 0) {
+          dec3Bsid = subBsid
+          dec3Acmod = subAcmod
+          dec3Lfe = subLfe
+          dec3SampleRate = SAMPLE_RATES.getOrElse(fscod) { 48000 }
         }
-        dec3SampleRate = SAMPLE_RATES.getOrElse(fscod) { 48000 }
       }
-    }
-    if (hasEc3Box && dec3BitrateKbps >= 768) {
-      // Standard Apple/Streaming Dolby Atmos E-AC-3 JOC carrier bitrate indicator
+      // ETSI TS 103 420 Annex C / Dolby Digital Plus JOC extension after ind_sub loop:
+      // reserved (7 bits) + flag_ec3_extension_type_a (1 bit) + complexity_index_type_a (8 bits)
+      if (br.remainingBits() >= 16) {
+        br.skipBits(7)
+        val flagEc3Joc = br.readBits(1)
+        val complexityIndex = br.readBits(8)
+        if (flagEc3Joc == 1) {
+          hasJocMarker = true
+          dec3ComplexityIndex = complexityIndex
+        }
+      } else if (hasEc3Box && dec3BitrateKbps >= 768) {
+        // Fallback only when dec3 box is truncated prior to extension bytes
+        hasJocMarker = true
+      }
+    } else if (hasEc3Box && dec3BitrateKbps >= 768) {
       hasJocMarker = true
     }
 
     val bedLabel = ACMOD_LABELS.getOrElse(dec3Acmod) { "3/2 (5ch Bed)" } + if (dec3Lfe) ".1" else ".0"
+    val channelLabel =
+      when {
+        hasJocMarker && dec3ComplexityIndex > 0 -> "$bedLabel + JOC ($dec3ComplexityIndex)"
+        hasJocMarker -> "$bedLabel + JOC"
+        else -> bedLabel
+      }
     val codec =
       when {
         hasEc3Box && hasJocMarker -> "MP4 · E-AC-3 JOC (Atmos)"
@@ -334,7 +395,7 @@ object Eac3JocBitstreamParser {
       isAtmosMetadataPresent = hasJocMarker,
       sampleRateHz = dec3SampleRate,
       bitrateKbps = dec3BitrateKbps,
-      channelConfigLabel = if (hasJocMarker) "$bedLabel + JOC" else bedLabel,
+      channelConfigLabel = channelLabel,
       bsid = dec3Bsid,
       lfeOn = dec3Lfe,
       syncFramesScanned = if (hasEc3Box) 1 else 0,
@@ -346,8 +407,14 @@ object Eac3JocBitstreamParser {
       fileSizeBytes = totalFileSizeBytes,
       diagnosticNotes =
         if (hasEc3Box) {
-          "Found `ec-3`/`dec3` ISO-BMFF box (bsid=$dec3Bsid, ${dec3BitrateKbps} kbps, $dec3SampleRate Hz). " +
-            if (hasJocMarker) "JOC complexity/Atmos box flag detected." else "Standard E-AC-3 container."
+          val jocNote =
+            when {
+              hasJocMarker && dec3ComplexityIndex > 0 ->
+                "JOC Atmos flag detected (complexity_index=$dec3ComplexityIndex)."
+              hasJocMarker -> "JOC Atmos flag detected."
+              else -> "Standard E-AC-3 container."
+            }
+          "Found `ec-3`/`dec3` ISO-BMFF box (bsid=$dec3Bsid, ${dec3BitrateKbps} kbps, $dec3SampleRate Hz). $jocNote"
         } else {
           "Standard MP4/M4A container detected. Audio decoded via Android MediaCodec and routed through the virtual-speaker binaural HRTF engine."
         },
@@ -428,21 +495,23 @@ object Eac3JocBitstreamParser {
       buffer[base + 5] = 0b10000_111.toByte()
       buffer[base + 6] = 0b11_000000.toByte()
 
-      // Embed EMDF container #1: OAMD (sync 0x5838, version=0, key_id=0, payload_id=11)
+      // Embed EMDF container #1: OAMD (sync 0x5838, container_length=32, version=0, key_id=0, payload_id=11)
       val oamdOffset = base + 32
       buffer[oamdOffset] = 0x58
       buffer[oamdOffset + 1] = 0x38
       buffer[oamdOffset + 2] = 0x00
       buffer[oamdOffset + 3] = 0x20
-      buffer[oamdOffset + 4] = (11 shl 3).toByte()
+      buffer[oamdOffset + 4] = 0x02 // ver=00, key=000, pid_hi=010
+      buffer[oamdOffset + 5] = 0xC0.toByte() // pid_lo=11 (11 = OAMD)
 
-      // Embed EMDF container #2: JOC (sync 0x5838, version=0, key_id=0, payload_id=14)
+      // Embed EMDF container #2: JOC (sync 0x5838, container_length=48, version=0, key_id=0, payload_id=14)
       val jocOffset = base + 128
       buffer[jocOffset] = 0x58
       buffer[jocOffset + 1] = 0x38
       buffer[jocOffset + 2] = 0x00
-      buffer[jocOffset + 3] = 0x48
-      buffer[jocOffset + 4] = (14 shl 3).toByte()
+      buffer[jocOffset + 3] = 0x30
+      buffer[jocOffset + 4] = 0x03 // ver=00, key=000, pid_hi=011
+      buffer[jocOffset + 5] = 0x80.toByte() // pid_lo=10 (14 = JOC)
     }
 
     return analyzeRawEac3("openjoc_selftest_48k.ec3", buffer, buffer.size.toLong())

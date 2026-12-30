@@ -194,4 +194,174 @@ class OpenJocBinauralTest {
     assertEquals(0, bypassed.objectPcm.size)
     assertTrue("Height bed must remain silent when disabled", (8..11).all { ch -> bypassed.bedPcm[ch].all { it == 0f } })
   }
+
+  @Test
+  fun sampleTrack_dec3AndBitAlignedEmdfVerified() {
+    val candidates =
+      listOf(
+        java.io.File("public/assets/aistudio/01_Gracias__Mix_2026__08fbaeab.m4a"),
+        java.io.File("../public/assets/aistudio/01_Gracias__Mix_2026__08fbaeab.m4a"),
+      )
+    val sampleFile = candidates.firstOrNull { it.exists() } ?: return
+
+    // 1. Test header sample analysis (same 256 KB window used by SpatialPlayerViewModel)
+    val header = ByteArray(256 * 1024)
+    sampleFile.inputStream().use { ins ->
+      var total = 0
+      while (total < header.size) {
+        val r = ins.read(header, total, header.size - total)
+        if (r <= 0) break
+        total += r
+      }
+    }
+    val m4aReport = Eac3JocBitstreamParser.analyze(sampleFile.name, header, sampleFile.length())
+    assertTrue("Expected E-AC-3 JOC detection from dec3 box", m4aReport.isEac3JocDetected)
+    assertTrue("Expected Atmos metadata flag", m4aReport.isAtmosMetadataPresent)
+    assertEquals(48000, m4aReport.sampleRateHz)
+    assertEquals(768, m4aReport.bitrateKbps)
+    assertEquals(16, m4aReport.bsid)
+    assertTrue("Expected complexity_index=16 in label/notes: ${m4aReport.channelConfigLabel} / ${m4aReport.diagnosticNotes}",
+      m4aReport.channelConfigLabel.contains("16") && m4aReport.diagnosticNotes.contains("complexity_index=16"))
+
+    // 2. Test raw E-AC-3 frames inside mdat (starts at offset 2169565, 3072 bytes/frame)
+    val rawChunk = ByteArray(3072 * 40)
+    java.io.RandomAccessFile(sampleFile, "r").use { raf ->
+      raf.seek(2169565L)
+      raf.readFully(rawChunk)
+    }
+    val rawReport = Eac3JocBitstreamParser.analyzeRawEac3("gracias_mdat_slice.ec3", rawChunk, rawChunk.size.toLong())
+    assertEquals(40, rawReport.syncFramesScanned)
+    assertEquals(16, rawReport.bsid)
+    assertEquals(48000, rawReport.sampleRateHz)
+    assertEquals(-17, rawReport.dialnormDb)
+    assertTrue("Expected EMDF containers on all 40 real frames, got ${rawReport.emdfPacketsFound}", rawReport.emdfPacketsFound >= 40)
+    assertTrue("Expected OAMD packets on all 40 real frames, got ${rawReport.oamdPacketsFound}", rawReport.oamdPacketsFound >= 40)
+    assertTrue("Expected JOC payload detection on real frames, got ${rawReport.jocPacketsFound}", rawReport.jocPacketsFound >= 40)
+
+    // 3. Test EmdfOamdParser on every individual frame (both byte-aligned and bit-shifted)
+    var framesWithOamd = 0
+    var framesWithJoc = 0
+    val singleFrame = ByteArray(3072)
+    for (i in 0 until 40) {
+      System.arraycopy(rawChunk, i * 3072, singleFrame, 0, 3072)
+      val parsed = EmdfOamdParser.parseEac3Frame(singleFrame, 3072, ptsUs = i * 32_000L, frameIndex = i.toLong())
+      if (parsed.hasOamdPayload) framesWithOamd++
+      if (parsed.hasJocPayload) framesWithJoc++
+      // Real ETSI TS 103 420 bytes must never cause bogus crash or NaN angles
+      parsed.dynamicObjects.forEach { assertTrue(it.azimuthDeg.isFinite() && it.elevationDeg.isFinite()) }
+    }
+    assertEquals("All 40 real frames must expose OAMD via bit-aligned scan", 40, framesWithOamd)
+    assertEquals("All 40 real frames must flag JOC via container length", 40, framesWithJoc)
+  }
+
+  @Test
+  fun universalFormatParser_detectsFlacOpusVorbisMp3AacAlacAndArtwork() {
+    // 1. FLAC fLaC + STREAMINFO (96 kHz, 2ch, 24-bit, 960000 samples = 10s)
+    val flac = ByteArray(64)
+    "fLaC".toByteArray().copyInto(flac, 0)
+    flac[4] = 0x80.toByte() // isLast=1, type=0 (STREAMINFO)
+    flac[7] = 34
+    val p = 8
+    // SR=96000 (0x17700), ch=2 (1), bps=24 (23 = 0x17)
+    flac[p + 10] = 0x17
+    flac[p + 11] = 0x70
+    flac[p + 12] = 0x03 // (0 << 4) | (1 << 1) | 1
+    flac[p + 13] = 0x70 // (7 << 4) | 0
+    flac[p + 14] = 0x00
+    flac[p + 15] = 0x0E.toByte()
+    flac[p + 16] = 0xA6.toByte()
+    flac[p + 17] = 0x00 // 960000
+    val flacRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("master.flac", flac, 12_000_000L)!!
+    assertEquals("FLAC", flacRep.containerFormat)
+    assertEquals(96000, flacRep.sampleRateHz)
+    assertEquals("2.0 Stereo", flacRep.channelConfigLabel)
+    assertEquals(10_000L, flacRep.durationMs)
+    assertEquals(24, com.example.openjoc.UniversalFormatParser.detectBitDepth(flac))
+
+    // 2. Ogg Opus
+    val opus = ByteArray(64)
+    "OggS".toByteArray().copyInto(opus, 0)
+    "OpusHead".toByteArray().copyInto(opus, 28)
+    opus[28 + 9] = 2 // stereo
+    java.nio.ByteBuffer.wrap(opus, 28 + 12, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(48000)
+    val opusRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("track.opus", opus, 100_000L)!!
+    assertEquals("Opus", opusRep.codecDetected)
+    assertEquals(48000, opusRep.sampleRateHz)
+    assertEquals("2.0 Stereo", opusRep.channelConfigLabel)
+
+    // 3. Ogg Vorbis
+    val vorbis = ByteArray(72)
+    "OggS".toByteArray().copyInto(vorbis, 0)
+    val vSig = byteArrayOf(0x01, 'v'.code.toByte(), 'o'.code.toByte(), 'r'.code.toByte(), 'b'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte())
+    vSig.copyInto(vorbis, 28)
+    vorbis[28 + 11] = 2
+    java.nio.ByteBuffer.wrap(vorbis, 28 + 12, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(44100)
+    java.nio.ByteBuffer.wrap(vorbis, 28 + 20, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(192_000)
+    val vorbisRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("track.ogg", vorbis, 100_000L)!!
+    assertEquals("Ogg Vorbis", vorbisRep.codecDetected)
+    assertEquals(44100, vorbisRep.sampleRateHz)
+    assertEquals(192, vorbisRep.bitrateKbps)
+
+    // 4. MP3 with ID3v2 header + APIC JPEG cover + MPEG1 Layer III 320 kbps 44.1 kHz
+    val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+    val apicBody = byteArrayOf(0x00) + "image/jpeg".toByteArray() + byteArrayOf(0x00, 0x03, 0x00) + fakeJpeg
+    val apicFrame = ByteArray(10 + apicBody.size)
+    "APIC".toByteArray().copyInto(apicFrame, 0)
+    java.nio.ByteBuffer.wrap(apicFrame, 4, 4).order(java.nio.ByteOrder.BIG_ENDIAN).putInt(apicBody.size)
+    apicBody.copyInto(apicFrame, 10)
+    val mp3 = ByteArray(10 + apicFrame.size + 16)
+    "ID3".toByteArray().copyInto(mp3, 0)
+    mp3[3] = 3 // ID3v2.3
+    mp3[9] = apicFrame.size.toByte()
+    apicFrame.copyInto(mp3, 10)
+    val audioOff = 10 + apicFrame.size
+    mp3[audioOff] = 0xFF.toByte()
+    mp3[audioOff + 1] = 0xFB.toByte() // MPEG1 Layer III
+    mp3[audioOff + 2] = 0xE0.toByte() // 320 kbps, 44.1 kHz
+    mp3[audioOff + 3] = 0x00 // Stereo
+    val mp3Rep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("song.mp3", mp3, 8_000_000L)!!
+    assertEquals("MP3", mp3Rep.containerFormat)
+    assertEquals(44100, mp3Rep.sampleRateHz)
+    assertEquals(320, mp3Rep.bitrateKbps)
+    val extractedApic = com.example.openjoc.UniversalFormatParser.extractEmbeddedArtworkBytes(mp3)
+    assertTrue("Expected extracted ID3v2 APIC JPEG bytes", extractedApic != null && extractedApic.contentEquals(fakeJpeg))
+
+    // 5. Raw ADTS AAC-LC 48 kHz stereo
+    val adts = byteArrayOf(0xFF.toByte(), 0xF1.toByte(), 0x4C, 0x80.toByte(), 0x20, 0x1F, 0xFC.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    val aacRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("stream.aac", adts, 500_000L)!!
+    assertEquals("AAC-LC (ADTS)", aacRep.codecDetected)
+    assertEquals(48000, aacRep.sampleRateHz)
+    assertEquals("2.0 Stereo", aacRep.channelConfigLabel)
+
+    // 6. MP4 / M4A with esds HE-AAC (AOT=5, 48 kHz, stereo)
+    val heAac = ByteArray(64)
+    "ftyp".toByteArray().copyInto(heAac, 4)
+    "M4A ".toByteArray().copyInto(heAac, 8)
+    "mp4a".toByteArray().copyInto(heAac, 16)
+    "esds".toByteArray().copyInto(heAac, 24)
+    heAac[34] = 0x05 // DecoderSpecificInfoTag
+    heAac[35] = 0x02 // length=2
+    // AOT=5 (00101), freqIdx=3 (0011 -> 48kHz), chCfg=2 (0010 -> stereo)
+    heAac[36] = 0x29 // (5 << 3) | (3 ushr 1) = 40 | 1 = 41
+    heAac[37] = 0x90.toByte() // ((3 and 1) << 7) | (2 << 3) = 128 | 16 = 144
+    val heRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("he.m4a", heAac, 2_000_000L)!!
+    assertEquals("HE-AAC (SBR)", heRep.codecDetected)
+    assertEquals(48000, heRep.sampleRateHz)
+    assertEquals("2.0 Stereo", heRep.channelConfigLabel)
+
+    // 7. MP4 / M4A ALAC (24-bit, 48 kHz, stereo)
+    val alac = ByteArray(80)
+    "ftyp".toByteArray().copyInto(alac, 4)
+    "M4A ".toByteArray().copyInto(alac, 8)
+    "alac".toByteArray().copyInto(alac, 16)
+    "alac".toByteArray().copyInto(alac, 28)
+    alac[28 + 13] = 24 // bitDepth
+    alac[28 + 17] = 2 // channels
+    java.nio.ByteBuffer.wrap(alac, 28 + 28, 4).order(java.nio.ByteOrder.BIG_ENDIAN).putInt(48000)
+    val alacRep = com.example.openjoc.UniversalFormatParser.analyzeOrNull("lossless.m4a", alac, 20_000_000L)!!
+    assertTrue("Expected ALAC codec, got ${alacRep.codecDetected}", alacRep.codecDetected.startsWith("ALAC"))
+    assertEquals(48000, alacRep.sampleRateHz)
+    assertEquals(24, com.example.openjoc.UniversalFormatParser.detectBitDepth(alac))
+  }
 }
+

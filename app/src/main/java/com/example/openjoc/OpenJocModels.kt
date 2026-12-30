@@ -393,5 +393,22 @@ data class SpatialTrack(
   val demoProgram: DemoProgramId? = null,
   val uriString: String? = null,
   val artworkResId: Int? = null,
+  val artworkUriString: String? = null,
+  val album: String = "",
+  val albumArtist: String = "",
+  val genre: String = "",
+  val year: Int = 0,
+  val trackNumber: Int = 0,
+  val discNumber: Int = 0,
+  val composer: String = "",
+  val bitDepth: Int = 0,
+  val fileSizeBytes: Long = 0L,
   val analysisReport: StreamAnalysisReport? = null,
+)
+
+data class UserPlaylist(
+  val id: String,
+  val name: String,
+  val trackIds: List<String> = emptyList(),
+  val createdAtMs: Long = System.currentTimeMillis(),
 )

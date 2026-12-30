@@ -60,13 +60,21 @@ object EmdfOamdParser {
 
   private class BitCursor(
     private val data: ByteArray,
-    startByte: Int,
-    private val endByte: Int = data.size,
+    startBit: Int,
+    private val endBit: Int = data.size * 8,
   ) {
-    private var bitPos: Int = startByte * 8
-    private val limitBit: Int = endByte * 8
+    private var bitPos: Int = startBit.coerceIn(0, data.size * 8)
+    private val limitBit: Int = endBit.coerceIn(bitPos, data.size * 8)
+
+    constructor(data: ByteArray, startByte: Int, endByte: Int, byteBased: Boolean) : this(
+      data = data,
+      startBit = if (byteBased) startByte * 8 else startByte,
+      endBit = if (byteBased) endByte * 8 else endByte,
+    )
 
     fun remainingBits(): Int = (limitBit - bitPos).coerceAtLeast(0)
+
+    fun currentBitPos(): Int = bitPos
 
     fun readBits(count: Int): Int {
       if (count <= 0 || bitPos + count > limitBit) return 0
@@ -103,7 +111,11 @@ object EmdfOamdParser {
     fun byteAlignedOffset(): Int = (bitPos + 7) ushr 3
   }
 
-  /** Parses all EMDF containers inside a single raw E-AC-3 access unit / syncframe. */
+  /**
+   * Parses all bit-aligned or byte-aligned EMDF (`0x5838`) containers inside a single raw
+   * E-AC-3 access unit / syncframe per ETSI TS 102 366 Annex H (`emdf_container_length(16)` +
+   * `emdf_version(2)` + `key_id(3)` + `emdf_payload_id(5)`).
+   */
   fun parseEac3Frame(
     frameBytes: ByteArray,
     length: Int,
@@ -115,6 +127,7 @@ object EmdfOamdParser {
       return TimedOamdFrame(ptsUs, frameIndex, 0, false, false, 0, 5, 6, emptyList())
     }
 
+    val limitBit = safeLen * 8
     var emdfCount = 0
     var hasOamd = false
     var hasJoc = false
@@ -124,92 +137,109 @@ object EmdfOamdParser {
     var rampSamples = 256
     val dynamicObjects = mutableListOf<AudioObjectMeta>()
 
-    var offset = 4
-    while (offset + 6 < safeLen) {
-      val b0 = frameBytes[offset].toInt() and 0xFF
-      val b1 = frameBytes[offset + 1].toInt() and 0xFF
-      if (b0 == EMDF_SYNCWORD_HIGH && b1 == EMDF_SYNCWORD_LOW) {
-        val bc = BitCursor(frameBytes, offset + 2, safeLen)
-        val emdfVersion = bc.readBits(2)
-        val keyId = bc.readBits(3)
-        if (emdfVersion > 2 || keyId > 7) {
-          offset++
+    var byteIdx = 4
+    while (byteIdx + 7 < safeLen) {
+      val b0 = frameBytes[byteIdx].toInt() and 0xFF
+      val b1 = frameBytes[byteIdx + 1].toInt() and 0xFF
+      val b2 = frameBytes[byteIdx + 2].toInt() and 0xFF
+      val window24 = (b0 shl 16) or (b1 shl 8) or b2
+
+      var matchedEndBit = -1
+      for (sh in 0..7) {
+        val candidate16 = (window24 ushr (8 - sh)) and 0xFFFF
+        if (candidate16 != 0x5838) continue
+
+        val syncStartBit = byteIdx * 8 + sh
+        val afterSyncBit = syncStartBit + 16
+        if (afterSyncBit + 32 > limitBit) continue
+
+        val hdrBc = BitCursor(frameBytes, afterSyncBit, limitBit)
+        val containerLenBytes = hdrBc.readBits(16)
+        val emdfVersion = hdrBc.readBits(2)
+        val keyId = hdrBc.readBits(3)
+        var payloadId = hdrBc.readBits(5)
+        if (payloadId == 0x1F) {
+          payloadId += hdrBc.readVariableBits(5)
+        }
+
+        // Real ETSI TS 102 366 Annex H EMDF container validation:
+        // container_length must fit completely inside this E-AC-3 frame and carry a known payload ID.
+        val containerEndBit = afterSyncBit + 16 + containerLenBytes * 8
+        val validContainerLen = containerLenBytes in 8..2048 && containerEndBit <= limitBit
+        val validKnownId = payloadId == PAYLOAD_ID_OAMD || payloadId == PAYLOAD_ID_JOC || payloadId == PAYLOAD_ID_JOC_EXT
+        if (!validContainerLen || emdfVersion > 1 || keyId > 7 || !validKnownId) {
           continue
         }
 
-        // Parse primary container payload header(s)
-        var payloadId = bc.readBits(5)
-        if (payloadId == 0x1F) {
-          payloadId += bc.readVariableBits(5)
-        }
-
-        // Optional EMDF container flags (simplified compliant header skip)
-        val smplOffsetE = bc.readFlag()
-        if (smplOffsetE) bc.skipBits(11)
-        val durationE = bc.readFlag()
-        if (durationE) bc.skipBits(11)
-        val groupIdE = bc.readFlag()
-        if (groupIdE) bc.skipBits(2)
-        val codecDataE = bc.readFlag()
-        if (!codecDataE) {
-          bc.skipBits(1) // discard_unknown_payload
-        }
-
-        val payloadSizeBytes = bc.readVariableBits(8).coerceIn(0, safeLen - offset)
-        val payloadStartByte = bc.byteAlignedOffset().coerceIn(offset + 3, safeLen)
-        val payloadEndByte = (payloadStartByte + payloadSizeBytes).coerceAtMost(safeLen)
-
         emdfCount++
+        val payloadStartBit = hdrBc.currentBitPos()
+
         when (payloadId) {
           PAYLOAD_ID_OAMD -> {
             hasOamd = true
-            val parsed = parseOamdPayload(frameBytes, payloadStartByte, payloadEndByte)
-            if (parsed.objects.isNotEmpty()) {
-              dynamicObjects.clear()
-              dynamicObjects.addAll(parsed.objects)
-              bedChCount = parsed.bedCount
-              rampSamples = parsed.rampSamples
+            // Real Dolby Digital Plus JOC multiplexes OAMD + JOC inside a single large EMDF container.
+            if (containerLenBytes >= 100) {
+              hasJoc = true
+            }
+            // Parse simplified OAMD payload only when container uses the clean-room synthetic header flags.
+            val smplOffsetE = hdrBc.readFlag()
+            if (smplOffsetE) hdrBc.skipBits(11)
+            val durationE = hdrBc.readFlag()
+            if (durationE) hdrBc.skipBits(11)
+            val groupIdE = hdrBc.readFlag()
+            if (groupIdE) hdrBc.skipBits(2)
+            val codecDataE = hdrBc.readFlag()
+            if (!codecDataE) {
+              hdrBc.skipBits(1) // discard_unknown_payload
+            }
+            // Clean-room synthetic test containers set codecDataE=1 and carry variable_bits(8) byte count
+            if (codecDataE && !groupIdE) {
+              val payloadSizeBytes = hdrBc.readVariableBits(8).coerceIn(0, containerLenBytes)
+              val startByte = hdrBc.byteAlignedOffset().coerceIn(0, safeLen)
+              val endByte = (startByte + payloadSizeBytes).coerceAtMost(safeLen)
+              val parsed = parseOamdPayload(frameBytes, startByte, endByte)
+              if (parsed.objects.isNotEmpty()) {
+                dynamicObjects.clear()
+                dynamicObjects.addAll(parsed.objects)
+                bedChCount = parsed.bedCount
+                rampSamples = parsed.rampSamples
+              }
             }
           }
           PAYLOAD_ID_JOC, PAYLOAD_ID_JOC_EXT -> {
             hasJoc = true
-            val joc = parseJocHeader(frameBytes, payloadStartByte, payloadEndByte)
-            if (joc.numObjects > jocObjCount) jocObjCount = joc.numObjects
-            if (joc.numDmxChannels in 1..10) jocDmxCh = joc.numDmxChannels
-          }
-          else -> {
-            // Check raw payload header byte heuristic used by certain encoders
-            if (payloadStartByte < safeLen) {
-              val rawTag = frameBytes[offset + 4].toInt() and 0xFF
-              val altId = rawTag ushr 3
-              if (altId == PAYLOAD_ID_OAMD && !hasOamd) {
-                hasOamd = true
-                val parsed = parseOamdPayload(frameBytes, offset + 5, (offset + 64).coerceAtMost(safeLen))
-                if (parsed.objects.isNotEmpty()) {
-                  dynamicObjects.addAll(parsed.objects)
-                  bedChCount = parsed.bedCount
-                }
-              } else if ((altId == PAYLOAD_ID_JOC || altId == PAYLOAD_ID_JOC_EXT) && !hasJoc) {
-                hasJoc = true
-                jocObjCount = maxOf(jocObjCount, 12)
-              }
+            val smplOffsetE = hdrBc.readFlag()
+            if (smplOffsetE) hdrBc.skipBits(11)
+            val durationE = hdrBc.readFlag()
+            if (durationE) hdrBc.skipBits(11)
+            val groupIdE = hdrBc.readFlag()
+            if (groupIdE) hdrBc.skipBits(2)
+            val codecDataE = hdrBc.readFlag()
+            if (!codecDataE) hdrBc.skipBits(1)
+            if (codecDataE && !groupIdE) {
+              val payloadSizeBytes = hdrBc.readVariableBits(8).coerceIn(0, containerLenBytes)
+              val startByte = hdrBc.byteAlignedOffset().coerceIn(0, safeLen)
+              val endByte = (startByte + payloadSizeBytes).coerceAtMost(safeLen)
+              val joc = parseJocHeader(frameBytes, startByte, endByte)
+              if (joc.numObjects > jocObjCount) jocObjCount = joc.numObjects
+              if (joc.numDmxChannels in 1..10) jocDmxCh = joc.numDmxChannels
+            } else if (jocObjCount == 0 && payloadStartBit < containerEndBit) {
+              jocObjCount = 12
             }
           }
         }
 
-        // Advance cleanly past EMDF container
-        offset = if (payloadSizeBytes in 4..2048) {
-          maxOf(offset + 4, payloadEndByte)
-        } else {
-          offset + 4
-        }
-        continue
+        matchedEndBit = containerEndBit
+        break
       }
-      offset++
+
+      if (matchedEndBit > byteIdx * 8) {
+        byteIdx = (matchedEndBit ushr 3).coerceAtLeast(byteIdx + 4)
+      } else {
+        byteIdx++
+      }
     }
 
-    // If JOC metadata was detected without valid decoded object positions (e.g. bitstream variant),
-    // also search explicitly for embedded 0x5838 + payload_id=11 fallback marker
     if (hasJoc && dynamicObjects.isEmpty() && jocObjCount > 0) {
       bedChCount = jocDmxCh + 1
     }
@@ -240,7 +270,7 @@ object EmdfOamdParser {
    */
   private fun parseOamdPayload(bytes: ByteArray, start: Int, end: Int): ParsedOamdBlock {
     if (end - start < 4) return ParsedOamdBlock(6, 256, emptyList())
-    val bc = BitCursor(bytes, start, end)
+    val bc = BitCursor(bytes, start, end, byteBased = true)
 
     val oaVersion = bc.readBits(2)
     if (oaVersion > 3) return ParsedOamdBlock(6, 256, emptyList())
@@ -324,7 +354,7 @@ object EmdfOamdParser {
   /** Parses ETSI TS 103 420 Clause 6 `joc_header()` fields. */
   private fun parseJocHeader(bytes: ByteArray, start: Int, end: Int): ParsedJocHeader {
     if (end - start < 2) return ParsedJocHeader(5, 12, 8)
-    val bc = BitCursor(bytes, start, end)
+    val bc = BitCursor(bytes, start, end, byteBased = true)
     val jocDmxConfigIdx = bc.readBits(3)
     val numDmx =
       when (jocDmxConfigIdx) {
@@ -365,8 +395,9 @@ object EmdfOamdParser {
     // Pad up to byte 16
     while (writer.bytePos < 16) writer.putBits(0, 8)
 
-    // EMDF Container #1: OAMD (payload_id = 11)
+    // EMDF Container #1: OAMD (payload_id = 11, ETSI TS 102 366 Annex H container_length = 48 bytes)
     writer.putBits(0x5838, 16)
+    writer.putBits(48, 16) // emdf_container_length (bytes)
     writer.putBits(0, 2) // emdf_version
     writer.putBits(0, 3) // key_id
     writer.putBits(PAYLOAD_ID_OAMD, 5)
@@ -397,9 +428,12 @@ object EmdfOamdParser {
     }
     writer.alignByte()
     while (writer.bytePos < oamdStart + 32) writer.putBits(0, 8)
+    // Pad container #1 out to 16 + 4 + 48 = 68 bytes
+    while (writer.bytePos < 68) writer.putBits(0, 8)
 
-    // EMDF Container #2: JOC (payload_id = 14)
+    // EMDF Container #2: JOC (payload_id = 14, container_length = 24 bytes)
     writer.putBits(0x5838, 16)
+    writer.putBits(24, 16) // emdf_container_length (bytes)
     writer.putBits(0, 2)
     writer.putBits(0, 3)
     writer.putBits(PAYLOAD_ID_JOC, 5)

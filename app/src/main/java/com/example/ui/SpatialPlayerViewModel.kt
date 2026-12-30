@@ -2,7 +2,6 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -14,6 +13,8 @@ import com.example.binaural.CustomSofaDataset
 import com.example.binaural.HeadTrackerSensorManager
 import com.example.binaural.HrtfDatabase
 import com.example.binaural.SofaHrtfParser
+import com.example.data.AudioMetadataDecoder
+import com.example.data.DeviceMusicScanner
 import com.example.data.SpatialPreferencesRepository
 import com.example.openjoc.DemoAtmosStreamGenerator
 import com.example.openjoc.Eac3JocBitstreamParser
@@ -26,6 +27,7 @@ import com.example.openjoc.OpenJocNativeBridge
 import com.example.openjoc.SpatialTrack
 import com.example.openjoc.SpeakerLayoutPreset
 import com.example.openjoc.StreamAnalysisReport
+import com.example.openjoc.UserPlaylist
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,11 +50,20 @@ enum class RepeatMode {
   ONE,
 }
 
+enum class LibraryTab(val label: String) {
+  ARTISTS("Artistas"),
+  ALBUMS("Álbumes"),
+  PLAYLISTS("Playlists"),
+  GENRES("Géneros"),
+  SONGS("Canciones"),
+}
+
 enum class LibraryFilter(val label: String) {
-  ALL("All"),
+  ALL("Todas"),
   EAC3_JOC("E-AC-3 JOC"),
-  M4A_IMPORTED("Imported"),
-  FAVORITES("Favorites"),
+  LOSSLESS("Lossless"),
+  M4A_IMPORTED("Dispositivo"),
+  FAVORITES("Favoritos"),
   DEMOS("Demos"),
 }
 
@@ -71,14 +82,19 @@ data class SpatialUiState(
   val demoTracks: List<SpatialTrack> = DemoAtmosStreamGenerator.builtInDemoTracks(),
   val importedTracks: List<SpatialTrack> = emptyList(),
   val favoriteTrackIds: Set<String> = emptySet(),
+  val playlists: List<UserPlaylist> = emptyList(),
   val activeTrack: SpatialTrack = DemoAtmosStreamGenerator.builtInDemoTracks().first(),
   val isPlaying: Boolean = false,
   val positionMs: Long = 0L,
   val durationMs: Long = 180_000L,
   val isShuffleEnabled: Boolean = false,
   val repeatMode: RepeatMode = RepeatMode.ALL,
+  val libraryTab: LibraryTab = LibraryTab.SONGS,
   val libraryFilter: LibraryFilter = LibraryFilter.ALL,
   val librarySearchQuery: String = "",
+  val isScanningLibrary: Boolean = false,
+  val scanProcessed: Int = 0,
+  val scanTotal: Int = 0,
   val config: BinauralRenderConfig = BinauralRenderConfig(),
   val telemetry: BinauralTelemetry = BinauralTelemetry(),
   val jocSummary: JocExtractionSummary = JocExtractionSummary(),
@@ -106,6 +122,8 @@ data class SpatialUiState(
             LibraryFilter.EAC3_JOC ->
               track.formatBadge.contains("JOC", ignoreCase = true) ||
                 track.analysisReport?.isEac3JocDetected == true
+            LibraryFilter.LOSSLESS ->
+              track.formatBadge in setOf("FLAC", "ALAC", "WAV", "ADM WAV")
             LibraryFilter.M4A_IMPORTED -> !track.isDemo
             LibraryFilter.FAVORITES -> track.id in favoriteTrackIds
             LibraryFilter.DEMOS -> track.isDemo
@@ -114,6 +132,8 @@ data class SpatialUiState(
           q.isEmpty() ||
             track.title.contains(q, ignoreCase = true) ||
             track.artist.contains(q, ignoreCase = true) ||
+            track.album.contains(q, ignoreCase = true) ||
+            track.genre.contains(q, ignoreCase = true) ||
             track.formatBadge.contains(q, ignoreCase = true) ||
             track.channelBadge.contains(q, ignoreCase = true)
         matchesFilter && matchesQuery
@@ -166,6 +186,7 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
           config = saved.config,
           importedTracks = saved.importedTracks,
           favoriteTrackIds = saved.favoriteTrackIds,
+          playlists = saved.playlists,
           showSpatialScene = saved.showSpatialScene,
           activeTrack = initialTrack,
           durationMs = initialTrack.durationMs.coerceAtLeast(1L),
@@ -280,12 +301,110 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     viewModelScope.launch { prefsRepo.saveFavoriteIds(updated) }
   }
 
+  fun setLibraryTab(tab: LibraryTab) {
+    _uiState.update { it.copy(libraryTab = tab) }
+  }
+
   fun setLibraryFilter(filter: LibraryFilter) {
     _uiState.update { it.copy(libraryFilter = filter) }
   }
 
   fun setLibrarySearchQuery(query: String) {
     _uiState.update { it.copy(librarySearchQuery = query) }
+  }
+
+  fun playCollection(tracks: List<SpatialTrack>, shuffle: Boolean = false) {
+    if (tracks.isEmpty()) return
+    _uiState.update { it.copy(isShuffleEnabled = shuffle) }
+    val target = if (shuffle) tracks.random() else tracks.first()
+    selectAndPlayTrack(target)
+  }
+
+  fun createPlaylist(rawName: String, initialTrackId: String? = null) {
+    val name = rawName.trim()
+    if (name.isEmpty()) return
+    val initialIds = if (initialTrackId != null) listOf(initialTrackId) else emptyList()
+    val newPl = UserPlaylist(id = "pl_${UUID.randomUUID()}", name = name, trackIds = initialIds)
+    val updated = listOf(newPl) + _uiState.value.playlists
+    val msg =
+      if (initialTrackId != null) "Playlist \"$name\" creada con la canción añadida"
+      else "Playlist \"$name\" creada"
+    _uiState.update { it.copy(playlists = updated, statusMessage = msg) }
+    viewModelScope.launch { prefsRepo.savePlaylists(updated) }
+  }
+
+  fun renamePlaylist(playlistId: String, rawName: String) {
+    val name = rawName.trim()
+    if (name.isEmpty()) return
+    val updated = _uiState.value.playlists.map { if (it.id == playlistId) it.copy(name = name) else it }
+    _uiState.update { it.copy(playlists = updated) }
+    viewModelScope.launch { prefsRepo.savePlaylists(updated) }
+  }
+
+  fun deletePlaylist(playlistId: String) {
+    val updated = _uiState.value.playlists.filterNot { it.id == playlistId }
+    _uiState.update { it.copy(playlists = updated, statusMessage = "Playlist eliminada") }
+    viewModelScope.launch { prefsRepo.savePlaylists(updated) }
+  }
+
+  fun addTrackToPlaylist(playlistId: String, trackId: String) {
+    var targetName = ""
+    val updated =
+      _uiState.value.playlists.map { pl ->
+        if (pl.id == playlistId) {
+          targetName = pl.name
+          if (trackId in pl.trackIds) pl else pl.copy(trackIds = pl.trackIds + trackId)
+        } else pl
+      }
+    _uiState.update {
+      it.copy(
+        playlists = updated,
+        statusMessage = if (targetName.isNotBlank()) "Añadida a \"$targetName\"" else null,
+      )
+    }
+    viewModelScope.launch { prefsRepo.savePlaylists(updated) }
+  }
+
+  fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+    val updated =
+      _uiState.value.playlists.map { pl ->
+        if (pl.id == playlistId) pl.copy(trackIds = pl.trackIds - trackId) else pl
+      }
+    _uiState.update { it.copy(playlists = updated) }
+    viewModelScope.launch { prefsRepo.savePlaylists(updated) }
+  }
+
+  fun scanDeviceLibrary() {
+    if (_uiState.value.isScanningLibrary) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isScanningLibrary = true, scanProcessed = 0, scanTotal = 0) }
+      val ctx = getApplication<Application>()
+      val scanned =
+        withContext(Dispatchers.IO) {
+          DeviceMusicScanner.scanDeviceMusic(ctx) { done, total ->
+            _uiState.update { it.copy(scanProcessed = done, scanTotal = total) }
+          }
+        }
+      val existing = _uiState.value.importedTracks
+      val scannedUris = scanned.mapNotNull { it.uriString }.toSet()
+      val merged = scanned + existing.filterNot { it.uriString in scannedUris }
+      val newCount = scanned.count { t -> existing.none { it.uriString == t.uriString } }
+      _uiState.update {
+        it.copy(
+          isScanningLibrary = false,
+          scanProcessed = scanned.size,
+          scanTotal = scanned.size,
+          importedTracks = merged,
+          statusMessage =
+            when {
+              scanned.isEmpty() -> "No se encontraron archivos de música en el dispositivo."
+              newCount > 0 -> "Escaneo listo: $newCount nuevas (${scanned.size} encontradas)."
+              else -> "Biblioteca actualizada (${scanned.size} canciones en el dispositivo)."
+            },
+        )
+      }
+      prefsRepo.saveImportedTracks(merged)
+    }
   }
 
   fun setShowSpatialScene(show: Boolean) {
@@ -405,42 +524,7 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
             runCatching {
               ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val name = queryFileName(uri) ?: "Imported Audio"
-            val size = queryFileSize(uri)
-            val sampleBytes = readHeaderSample(uri, maxBytes = 256 * 1024)
-            val analysis =
-              Eac3JocBitstreamParser.analyze(
-                fileName = name,
-                bytes = sampleBytes,
-                totalFileSizeBytes = if (size > 0) size else sampleBytes.size.toLong(),
-              )
-            val (metaTitle, metaArtist, metaDurationMs) = queryMediaMetadata(uri)
-            val ext = name.substringAfterLast('.', "M4A").uppercase()
-            val badge =
-              when {
-                analysis.isEac3JocDetected -> "E-AC-3 JOC"
-                analysis.containerFormat.contains("MP4", ignoreCase = true) -> ext
-                else -> analysis.containerFormat.take(10)
-              }
-            val resolvedDuration =
-              when {
-                metaDurationMs > 0L -> metaDurationMs
-                analysis.durationMs > 0L -> analysis.durationMs
-                else -> 180_000L
-              }
-            SpatialTrack(
-              id = "local_${UUID.randomUUID()}",
-              title = metaTitle ?: name.substringBeforeLast('.'),
-              artist = metaArtist ?: analysis.codecDetected,
-              formatBadge = badge,
-              channelBadge = analysis.channelConfigLabel,
-              durationMs = resolvedDuration,
-              sampleRateHz = analysis.sampleRateHz,
-              bitrateKbps = analysis.bitrateKbps,
-              isDemo = false,
-              uriString = uri.toString(),
-              analysisReport = analysis,
-            )
+            AudioMetadataDecoder.decodeTrack(context = ctx, uri = uri)
           }
         }
 
@@ -451,8 +535,8 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
         it.copy(
           importedTracks = merged,
           statusMessage =
-            if (addedTracks.size == 1) "Added \"${addedTracks.first().title}\" (${addedTracks.first().formatBadge})"
-            else "Added ${addedTracks.size} files to your library",
+            if (addedTracks.size == 1) "Añadida \"${addedTracks.first().title}\" (${addedTracks.first().formatBadge})"
+            else "Añadidas ${addedTracks.size} canciones a tu biblioteca",
         )
       }
       prefsRepo.saveImportedTracks(merged)
@@ -551,28 +635,6 @@ class SpatialPlayerViewModel(application: Application) : AndroidViewModel(applic
     return cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
       if (c.moveToFirst()) c.getString(0) else null
     }
-  }
-
-  private fun queryMediaMetadata(uri: Uri): Triple<String?, String?, Long> {
-    val retriever = MediaMetadataRetriever()
-    return try {
-      retriever.setDataSource(getApplication<Application>(), uri)
-      val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
-      val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
-      val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-      Triple(title, artist, dur)
-    } catch (_: Exception) {
-      Triple(null, null, 0L)
-    } finally {
-      runCatching { retriever.release() }
-    }
-  }
-
-  private fun queryFileSize(uri: Uri): Long {
-    val cr = getApplication<Application>().contentResolver
-    return cr.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-      if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
-    } ?: 0L
   }
 
   private fun readHeaderSample(uri: Uri, maxBytes: Int): ByteArray {

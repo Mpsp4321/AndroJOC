@@ -14,6 +14,7 @@ import com.example.openjoc.HrtfProfile
 import com.example.openjoc.SpatialTrack
 import com.example.openjoc.SpeakerLayoutPreset
 import com.example.openjoc.StreamAnalysisReport
+import com.example.openjoc.UserPlaylist
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -25,6 +26,7 @@ data class PersistedAppPreferences(
   val config: BinauralRenderConfig = BinauralRenderConfig(),
   val importedTracks: List<SpatialTrack> = emptyList(),
   val favoriteTrackIds: Set<String> = emptySet(),
+  val playlists: List<UserPlaylist> = emptyList(),
   val showSpatialScene: Boolean = false,
 )
 
@@ -41,6 +43,7 @@ class SpatialPreferencesRepository(private val context: Context) {
     val SHOW_SPATIAL_SCENE = booleanPreferencesKey("show_spatial_scene")
     val FAVORITE_IDS = stringSetPreferencesKey("favorite_track_ids")
     val IMPORTED_TRACKS_JSON = stringPreferencesKey("imported_tracks_json")
+    val PLAYLISTS_JSON = stringPreferencesKey("playlists_json")
   }
 
   val preferencesFlow: Flow<PersistedAppPreferences> =
@@ -68,6 +71,7 @@ class SpatialPreferencesRepository(private val context: Context) {
         config = config,
         importedTracks = decodeTracksJson(prefs[Keys.IMPORTED_TRACKS_JSON]),
         favoriteTrackIds = prefs[Keys.FAVORITE_IDS] ?: emptySet(),
+        playlists = decodePlaylistsJson(prefs[Keys.PLAYLISTS_JSON]),
         showSpatialScene = prefs[Keys.SHOW_SPATIAL_SCENE] ?: false,
       )
     }
@@ -104,6 +108,55 @@ class SpatialPreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun savePlaylists(playlists: List<UserPlaylist>) {
+    val json = encodePlaylistsJson(playlists)
+    context.spatialDataStore.edit { prefs ->
+      prefs[Keys.PLAYLISTS_JSON] = json
+    }
+  }
+
+  private fun encodePlaylistsJson(playlists: List<UserPlaylist>): String {
+    val arr = JSONArray()
+    playlists.forEach { pl ->
+      val obj = JSONObject()
+      obj.put("id", pl.id)
+      obj.put("name", pl.name)
+      obj.put("createdAtMs", pl.createdAtMs)
+      val ids = JSONArray()
+      pl.trackIds.forEach { ids.put(it) }
+      obj.put("trackIds", ids)
+      arr.put(obj)
+    }
+    return arr.toString()
+  }
+
+  private fun decodePlaylistsJson(raw: String?): List<UserPlaylist> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return runCatching {
+      val arr = JSONArray(raw)
+      buildList {
+        for (i in 0 until arr.length()) {
+          val obj = arr.getJSONObject(i)
+          val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+          val name = obj.optString("name").takeIf { it.isNotBlank() } ?: continue
+          val idsArr = obj.optJSONArray("trackIds")
+          val trackIds =
+            if (idsArr != null) {
+              List(idsArr.length()) { idx -> idsArr.optString(idx) }.filter { it.isNotBlank() }
+            } else emptyList()
+          add(
+            UserPlaylist(
+              id = id,
+              name = name,
+              trackIds = trackIds,
+              createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
+            )
+          )
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+
   private fun encodeTracksJson(tracks: List<SpatialTrack>): String {
     val arr = JSONArray()
     tracks.forEach { t ->
@@ -117,6 +170,16 @@ class SpatialPreferencesRepository(private val context: Context) {
       obj.put("sampleRateHz", t.sampleRateHz)
       obj.put("bitrateKbps", t.bitrateKbps)
       obj.put("uriString", t.uriString ?: "")
+      obj.put("artworkUriString", t.artworkUriString ?: "")
+      obj.put("album", t.album)
+      obj.put("albumArtist", t.albumArtist)
+      obj.put("genre", t.genre)
+      obj.put("year", t.year)
+      obj.put("trackNumber", t.trackNumber)
+      obj.put("discNumber", t.discNumber)
+      obj.put("composer", t.composer)
+      obj.put("bitDepth", t.bitDepth)
+      obj.put("fileSizeBytes", t.fileSizeBytes)
       t.analysisReport?.let { r ->
         val rep = JSONObject()
         rep.put("fileName", r.fileName)
@@ -188,6 +251,16 @@ class SpatialPreferencesRepository(private val context: Context) {
               bitrateKbps = obj.optInt("bitrateKbps", 0),
               isDemo = false,
               uriString = uriStr,
+              artworkUriString = obj.optString("artworkUriString").takeIf { it.isNotBlank() },
+              album = obj.optString("album", ""),
+              albumArtist = obj.optString("albumArtist", ""),
+              genre = obj.optString("genre", ""),
+              year = obj.optInt("year", 0),
+              trackNumber = obj.optInt("trackNumber", 0),
+              discNumber = obj.optInt("discNumber", 0),
+              composer = obj.optString("composer", ""),
+              bitDepth = obj.optInt("bitDepth", 0),
+              fileSizeBytes = obj.optLong("fileSizeBytes", 0L),
               analysisReport = report,
             )
           )

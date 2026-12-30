@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,26 +53,22 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.ui.DomeCameraMode
 import com.example.ui.RepeatMode
 import com.example.ui.SpatialUiState
 import com.example.ui.components.BinauralOutputMeters
 import com.example.ui.components.SpatialSoundfieldDome
+import com.example.ui.components.TrackArtwork
 import com.example.ui.theme.AtmosCyan
 import com.example.ui.theme.AtmosCyanContainer
 import com.example.ui.theme.HeightViolet
+import com.example.ui.theme.MeterGreen
 import com.example.ui.theme.ObjectAmber
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.StudioHairline
@@ -85,9 +79,9 @@ import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.StudioSurfaceHigh
 
 /**
- * Clean, low-resource Now Playing screen tailored for `.m4a` (E-AC-3 JOC) music playback.
- * The 3D Spatial Scene / objects visualization is hidden by default and only rendered
- * when the user explicitly toggles the secondary scene button.
+ * Clean, low-resource Now Playing screen supporting cover art & decoded metadata
+ * across E-AC-3 JOC, MP3, AAC-LC, HE-AAC, Opus, Ogg Vorbis, FLAC, ALAC, and WAV.
+ * The 3D Spatial Scene / objects visualization stays hidden by default.
  */
 @Composable
 fun StageScreen(
@@ -109,6 +103,7 @@ fun StageScreen(
 ) {
   val scrollState = rememberScrollState()
   val isFavorite = state.activeTrack.id in state.favoriteTrackIds
+  val track = state.activeTrack
 
   Box(
     modifier = modifier.fillMaxSize(),
@@ -132,7 +127,7 @@ fun StageScreen(
       ) {
         Column {
           Text(
-            text = "NOW PLAYING",
+            text = "REPRODUCIENDO",
             style = MaterialTheme.typography.labelSmall,
             color = StudioInkMuted,
           )
@@ -149,7 +144,7 @@ fun StageScreen(
           ) {
             Icon(
               imageVector = Icons.Outlined.Radar,
-              contentDescription = if (state.showSpatialScene) "Hide spatial scene" else "Show spatial scene",
+              contentDescription = if (state.showSpatialScene) "Ocultar escena espacial" else "Mostrar escena espacial",
               tint = if (state.showSpatialScene) AtmosCyan else StudioInkMuted,
             )
           }
@@ -159,66 +154,29 @@ fun StageScreen(
           ) {
             Icon(
               imageVector = Icons.Outlined.Info,
-              contentDescription = "Track stream metadata",
+              contentDescription = "Ver metadatos de la canción",
               tint = StudioInkSecondary,
             )
           }
         }
       }
 
-      // Main Artwork Hero (or optional secondary Spatial Scene when user explicitly enables it)
+      // Main Artwork Hero (supports embedded/cached covers, bundled demos, and fallback graphic)
       if (!state.showSpatialScene) {
-        val artId = state.activeTrack.artworkResId
-        Surface(
+        TrackArtwork(
+          track = track,
+          isPlaying = false,
+          cornerRadius = 28.dp,
+          showFormatLabelOnFallback = true,
+          elevation = 12.dp,
+          iconSize = 68.dp,
+          fallbackIcon = Icons.Rounded.GraphicEq,
           modifier =
             Modifier
               .fillMaxWidth(0.86f)
               .widthIn(max = 320.dp)
               .aspectRatio(1f),
-          shape = RoundedCornerShape(28.dp),
-          color = StudioSurface,
-          border = BorderStroke(1.dp, StudioHairline),
-          shadowElevation = 12.dp,
-        ) {
-          if (artId != null) {
-            val previewPainter = if (LocalInspectionMode.current) painterResource(artId) else null
-            AsyncImage(
-              model = artId,
-              contentDescription = "${state.activeTrack.title} album art",
-              placeholder = previewPainter,
-              error = previewPainter,
-              contentScale = ContentScale.Crop,
-              modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(28.dp)),
-            )
-          } else {
-            Box(
-              modifier =
-                Modifier.fillMaxSize().background(
-                  Brush.radialGradient(
-                    colors = listOf(AtmosCyanContainer, StudioSurface, ObsidianCanvas),
-                  )
-                ),
-              contentAlignment = Alignment.Center,
-            ) {
-              Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Rounded.GraphicEq,
-                  contentDescription = null,
-                  tint = AtmosCyan,
-                  modifier = Modifier.size(64.dp),
-                )
-                Text(
-                  text = state.activeTrack.formatBadge,
-                  style = MaterialTheme.typography.labelMedium,
-                  color = AtmosCyan,
-                )
-              }
-            }
-          }
-        }
+        )
       }
 
       // Optional Secondary Feature: Spatial Objects Visualizer (OFF by default)
@@ -241,7 +199,7 @@ fun StageScreen(
             ) {
               val activeObjCount = state.telemetry.activeObjects.count { !it.isBedChannel }
               Text(
-                text = "SPATIAL SCENE · $activeObjCount OBJ",
+                text = "ESCENA ESPACIAL · $activeObjCount OBJ",
                 style = MaterialTheme.typography.labelSmall,
                 color = ObjectAmber,
               )
@@ -257,7 +215,7 @@ fun StageScreen(
                 ) {
                   Icon(
                     imageVector = Icons.Outlined.MyLocation,
-                    contentDescription = "Re-center head pose",
+                    contentDescription = "Centrar orientación",
                     tint = AtmosCyan,
                     modifier = Modifier.size(18.dp),
                   )
@@ -306,57 +264,77 @@ fun StageScreen(
 
       Spacer(modifier = Modifier.height(2.dp))
 
-      // Track Title, Artist & Favorite Button
+      // Track Title, Artist, Album/Year/Genre & Favorite Button
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
           Text(
-            text = state.activeTrack.title,
+            text = track.title,
             style = MaterialTheme.typography.headlineMedium,
             color = StudioInk,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = state.activeTrack.artist,
+            text = track.artist.ifBlank { "Artista desconocido" },
             style = MaterialTheme.typography.bodyLarge,
             color = StudioInkSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
+          val extraMeta =
+            listOfNotNull(
+              track.album.takeIf { it.isNotBlank() },
+              track.year.takeIf { it > 0 }?.toString(),
+              track.genre.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+          if (extraMeta.isNotBlank()) {
+            Text(
+              text = extraMeta,
+              style = MaterialTheme.typography.bodySmall,
+              color = StudioInkMuted,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
         }
         IconButton(
-          onClick = { onToggleFavorite(state.activeTrack.id) },
+          onClick = { onToggleFavorite(track.id) },
           modifier = Modifier.testTag("player_favorite_button"),
         ) {
           Icon(
             imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-            contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
+            contentDescription = if (isFavorite) "Quitar de favoritos" else "Añadir a favoritos",
             tint = if (isFavorite) ObjectAmber else StudioInkSecondary,
           )
         }
       }
 
-      // Concise Format / OpenJOC Telemetry Pills
+      // Format / Audio Metadata Pills
       Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        FormatChip(text = state.activeTrack.formatBadge, color = AtmosCyan)
-        FormatChip(text = state.activeTrack.channelBadge, color = HeightViolet)
+        FormatChip(text = track.formatBadge, color = AtmosCyan)
+        FormatChip(text = track.channelBadge, color = HeightViolet)
+        if (track.bitDepth > 0) {
+          FormatChip(text = "${track.bitDepth}-bit", color = MeterGreen)
+        }
         if (state.jocSummary.isEac3Stream && !state.config.bypassToStereo) {
           FormatChip(
-            text = if (state.config.enableJocObjects) state.jocSummary.modeLabel else "5.1 Core Only",
+            text = if (state.config.enableJocObjects) state.jocSummary.modeLabel else "5.1 Core",
             color = if (state.config.enableJocObjects) ObjectAmber else StudioInkMuted,
           )
         }
+        val khz =
+          if (track.sampleRateHz % 1000 == 0) "${track.sampleRateHz / 1000} kHz"
+          else "${"%.1f".format(track.sampleRateHz / 1000.0)} kHz"
         FormatChip(
-          text = "${state.activeTrack.sampleRateHz / 1000} kHz" +
-            if (state.activeTrack.bitrateKbps > 0) " · ${state.activeTrack.bitrateKbps}k" else "",
+          text = khz + if (track.bitrateKbps > 0) " · ${track.bitrateKbps}k" else "",
           color = StudioInkSecondary,
         )
       }
@@ -393,7 +371,7 @@ fun StageScreen(
         }
       }
 
-      // Main Transport Controls: Shuffle / Prev / Play-Pause / Next / Repeat
+      // Main Transport Controls
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -405,7 +383,7 @@ fun StageScreen(
         ) {
           Icon(
             imageVector = Icons.Rounded.Shuffle,
-            contentDescription = "Toggle shuffle",
+            contentDescription = "Reproducción aleatoria",
             tint = if (state.isShuffleEnabled) AtmosCyan else StudioInkMuted,
           )
         }
@@ -416,7 +394,7 @@ fun StageScreen(
         ) {
           Icon(
             imageVector = Icons.Rounded.SkipPrevious,
-            contentDescription = "Previous track",
+            contentDescription = "Canción anterior",
             tint = StudioInk,
             modifier = Modifier.size(34.dp),
           )
@@ -434,7 +412,7 @@ fun StageScreen(
         ) {
           Icon(
             imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-            contentDescription = if (state.isPlaying) "Pause" else "Play",
+            contentDescription = if (state.isPlaying) "Pausar" else "Reproducir",
             modifier = Modifier.size(38.dp),
           )
         }
@@ -445,7 +423,7 @@ fun StageScreen(
         ) {
           Icon(
             imageVector = Icons.Rounded.SkipNext,
-            contentDescription = "Next track",
+            contentDescription = "Siguiente canción",
             tint = StudioInk,
             modifier = Modifier.size(34.dp),
           )
@@ -457,7 +435,7 @@ fun StageScreen(
         ) {
           Icon(
             imageVector = if (state.repeatMode == RepeatMode.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-            contentDescription = "Repeat mode ${state.repeatMode.name}",
+            contentDescription = "Modo de repetición ${state.repeatMode.name}",
             tint = if (state.repeatMode != RepeatMode.OFF) AtmosCyan else StudioInkMuted,
           )
         }
@@ -477,13 +455,13 @@ fun StageScreen(
         ) {
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = if (state.config.bypassToStereo) "Stereo Bypass" else "OpenJOC Binaural",
+              text = if (state.config.bypassToStereo) "Estéreo directo" else "OpenJOC Binaural",
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
               color = StudioInk,
             )
             Text(
-              text = if (state.showSpatialScene) "Spatial visualizer active" else "Low-power audio mode",
+              text = if (state.showSpatialScene) "Visualizador espacial activo" else "Modo audio de bajo consumo",
               style = MaterialTheme.typography.bodySmall,
               color = StudioInkMuted,
             )
@@ -517,7 +495,7 @@ fun StageScreen(
 
       if (!state.showSpatialScene) {
         Text(
-          text = "Tap the radar icon above to show the optional Spatial Scene",
+          text = "Pulsa el icono de radar arriba para mostrar la Escena Espacial opcional",
           style = MaterialTheme.typography.bodySmall,
           color = StudioInkMuted,
           textAlign = TextAlign.Center,
@@ -544,7 +522,7 @@ private fun FormatChip(text: String, color: Color) {
   }
 }
 
-private fun formatDuration(ms: Long): String {
+internal fun formatDuration(ms: Long): String {
   val totalSec = (ms / 1000L).coerceAtLeast(0L)
   val mins = totalSec / 60L
   val secs = totalSec % 60L

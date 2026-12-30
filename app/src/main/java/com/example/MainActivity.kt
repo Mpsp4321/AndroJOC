@@ -1,5 +1,8 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,12 +25,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -57,13 +61,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -74,9 +82,11 @@ import androidx.navigation.compose.rememberNavController
 import com.example.openjoc.JocExtractionSummary
 import com.example.openjoc.SpatialTrack
 import com.example.ui.SpatialPlayerViewModel
+import com.example.ui.components.TrackArtwork
 import com.example.ui.screens.BinauralScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.StageScreen
+import com.example.ui.screens.formatDuration
 import com.example.ui.theme.AtmosCyan
 import com.example.ui.theme.AtmosCyanContainer
 import com.example.ui.theme.HeightViolet
@@ -91,6 +101,7 @@ import com.example.ui.theme.StudioInkSecondary
 import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.StudioSurfaceHigh
 import com.example.ui.theme.StudioSurfaceLow
+import kotlinx.coroutines.launch
 
 private const val ROUTE_LIBRARY = "library"
 private const val ROUTE_PLAYER = "player"
@@ -105,8 +116,8 @@ private data class NavDestination(
 
 private val Destinations =
   listOf(
-    NavDestination(ROUTE_LIBRARY, "Library", Icons.Outlined.LibraryMusic, Icons.Rounded.LibraryMusic),
-    NavDestination(ROUTE_PLAYER, "Player", Icons.Outlined.PlayCircle, Icons.Rounded.PlayCircle),
+    NavDestination(ROUTE_LIBRARY, "Biblioteca", Icons.Outlined.LibraryMusic, Icons.Rounded.LibraryMusic),
+    NavDestination(ROUTE_PLAYER, "Reproductor", Icons.Outlined.PlayCircle, Icons.Rounded.PlayCircle),
     NavDestination(ROUTE_AUDIO, "Audio", Icons.Outlined.Tune, Icons.Rounded.Tune),
   )
 
@@ -130,8 +141,40 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentRoute = backStackEntry?.destination?.route ?: ROUTE_LIBRARY
   val snackbarHostState = remember { SnackbarHostState() }
+  val context = LocalContext.current
+  val scope = rememberCoroutineScope()
 
-  // Zero-permission Storage Access Framework pickers (supports multi-select .m4a albums!)
+  val audioPermission =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+      Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+
+  val permissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        vm.scanDeviceLibrary()
+      } else {
+        scope.launch {
+          snackbarHostState.showSnackbar(
+            "Permiso denegado. Puedes añadir canciones manualmente usando el botón \"Añadir\"."
+          )
+        }
+      }
+    }
+
+  val requestScanDevice = {
+    val hasPermission =
+      ContextCompat.checkSelfPermission(context, audioPermission) == PackageManager.PERMISSION_GRANTED
+    if (hasPermission) {
+      vm.scanDeviceLibrary()
+    } else {
+      permissionLauncher.launch(audioPermission)
+    }
+  }
+
+  // Zero-permission Storage Access Framework pickers (supports multi-select audio albums)
   val openAudioLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
       if (uris.isNotEmpty()) vm.importAudioDocuments(uris)
@@ -269,6 +312,7 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
                   navigateTo(ROUTE_PLAYER)
                 },
                 onOpenFiles = launchAudioPicker,
+                onScanDevice = requestScanDevice,
                 onPlayAll = {
                   vm.playAllFiltered()
                   navigateTo(ROUTE_PLAYER)
@@ -277,11 +321,21 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
                   vm.shufflePlayAll()
                   navigateTo(ROUTE_PLAYER)
                 },
+                onPlayCollection = { tracks, shuffle ->
+                  vm.playCollection(tracks, shuffle)
+                  navigateTo(ROUTE_PLAYER)
+                },
                 onToggleFavorite = vm::toggleFavorite,
                 onRemoveTrack = vm::removeImportedTrack,
                 onInspectTrack = vm::inspectTrack,
+                onTabChange = vm::setLibraryTab,
                 onFilterChange = vm::setLibraryFilter,
                 onSearchChange = vm::setLibrarySearchQuery,
+                onCreatePlaylist = { name, trackId -> vm.createPlaylist(name, trackId) },
+                onRenamePlaylist = vm::renamePlaylist,
+                onDeletePlaylist = vm::deletePlaylist,
+                onAddTrackToPlaylist = vm::addTrackToPlaylist,
+                onRemoveTrackFromPlaylist = vm::removeTrackFromPlaylist,
               )
             }
             composable(ROUTE_PLAYER) {
@@ -331,7 +385,7 @@ private fun SpatialJocApp(vm: SpatialPlayerViewModel = viewModel()) {
       }
     }
 
-    // On-demand Stream / Bitstream Metadata Sheet (keeps main UI clean & low-overhead)
+    // Complete Decoded Metadata & Stream Diagnostics Sheet
     state.inspectedTrack?.let { track ->
       ModalBottomSheet(
         onDismissRequest = { vm.inspectTrack(null) },
@@ -365,15 +419,16 @@ private fun MiniPlayerBar(
   ) {
     Column {
       Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        Icon(
-          imageVector = Icons.Rounded.GraphicEq,
-          contentDescription = null,
-          tint = AtmosCyan,
-          modifier = Modifier.size(22.dp),
+        TrackArtwork(
+          track = track,
+          isPlaying = isPlaying,
+          cornerRadius = 10.dp,
+          iconSize = 20.dp,
+          modifier = Modifier.size(44.dp),
         )
         Column(modifier = Modifier.weight(1f)) {
           Text(
@@ -384,8 +439,14 @@ private fun MiniPlayerBar(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
+          val sub =
+            buildString {
+              append(track.artist.ifBlank { "Artista desconocido" })
+              append(" · ")
+              append(track.formatBadge)
+            }
           Text(
-            text = "${track.formatBadge} · ${track.channelBadge}",
+            text = sub,
             style = MaterialTheme.typography.labelSmall,
             color = AtmosCyan,
             maxLines = 1,
@@ -395,14 +456,14 @@ private fun MiniPlayerBar(
         IconButton(onClick = onPlayPause, modifier = Modifier.testTag("mini_play_pause_button")) {
           Icon(
             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-            contentDescription = if (isPlaying) "Pause" else "Play",
+            contentDescription = if (isPlaying) "Pausar" else "Reproducir",
             tint = StudioInk,
           )
         }
         IconButton(onClick = onNext, modifier = Modifier.testTag("mini_next_button")) {
           Icon(
             imageVector = Icons.Rounded.SkipNext,
-            contentDescription = "Next track",
+            contentDescription = "Siguiente canción",
             tint = StudioInkSecondary,
           )
         }
@@ -425,41 +486,126 @@ private fun TrackStreamDetailsSheet(
 ) {
   val rep = track.analysisReport
   Column(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 20.dp, vertical = 8.dp),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
-    Text(text = track.title, style = MaterialTheme.typography.titleLarge, color = StudioInk)
-    Text(text = track.artist, style = MaterialTheme.typography.bodyMedium, color = StudioInkSecondary)
+    // Cover art + Primary Title Header
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      TrackArtwork(
+        track = track,
+        cornerRadius = 14.dp,
+        iconSize = 30.dp,
+        modifier = Modifier.size(76.dp),
+      )
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+          text = track.title,
+          style = MaterialTheme.typography.titleLarge,
+          color = StudioInk,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = track.artist.ifBlank { "Artista desconocido" },
+          style = MaterialTheme.typography.bodyMedium,
+          color = StudioInkSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (track.album.isNotBlank()) {
+          Text(
+            text = track.album,
+            style = MaterialTheme.typography.bodySmall,
+            color = AtmosCyan,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+    }
+
     HorizontalDivider(color = StudioHairline)
 
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-      DetailStat("FORMAT", track.formatBadge, AtmosCyan)
-      DetailStat("LAYOUT", track.channelBadge, HeightViolet)
-      DetailStat("RATE", "${track.sampleRateHz / 1000} kHz", MeterGreen)
-      DetailStat("BITRATE", if (track.bitrateKbps > 0) "${track.bitrateKbps}k" else "VBR", ObjectAmber)
+      DetailStat("FORMATO", track.formatBadge, AtmosCyan)
+      DetailStat("CANALES", track.channelBadge, HeightViolet)
+      val khz =
+        if (track.sampleRateHz % 1000 == 0) "${track.sampleRateHz / 1000} kHz"
+        else "${"%.1f".format(track.sampleRateHz / 1000.0)} kHz"
+      DetailStat("MUESTREO", khz, MeterGreen)
+      DetailStat("BITRATE", if (track.bitrateKbps > 0) "${track.bitrateKbps} kbps" else "VBR", ObjectAmber)
+    }
+
+    HorizontalDivider(color = StudioHairline)
+    Text(
+      text = "METADATOS",
+      style = MaterialTheme.typography.labelSmall,
+      color = StudioInkMuted,
+    )
+
+    Surface(
+      modifier = Modifier.fillMaxWidth(),
+      shape = RoundedCornerShape(14.dp),
+      color = StudioSurfaceHigh.copy(alpha = 0.65f),
+      border = BorderStroke(1.dp, StudioHairline),
+    ) {
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        MetadataRow("Álbum", track.album.ifBlank { "—" })
+        MetadataRow("Artista", track.artist.ifBlank { "—" })
+        if (track.albumArtist.isNotBlank() && track.albumArtist != track.artist) {
+          MetadataRow("Artista del álbum", track.albumArtist)
+        }
+        MetadataRow("Género", track.genre.ifBlank { "—" })
+        if (track.year > 0) MetadataRow("Año", track.year.toString())
+        val trackDisc =
+          buildString {
+            if (track.trackNumber > 0) append(track.trackNumber)
+            if (track.discNumber > 0) {
+              if (isNotEmpty()) append(" · ")
+              append("Disco ${track.discNumber}")
+            }
+          }
+        if (trackDisc.isNotEmpty()) MetadataRow("Pista", trackDisc)
+        if (track.composer.isNotBlank()) MetadataRow("Compositor", track.composer)
+        if (track.bitDepth > 0) MetadataRow("Profundidad", "${track.bitDepth}-bit")
+        MetadataRow("Duración", formatDuration(track.durationMs))
+        val sizeBytes = if (track.fileSizeBytes > 0L) track.fileSizeBytes else (rep?.fileSizeBytes ?: 0L)
+        if (sizeBytes > 0L) MetadataRow("Tamaño", formatFileSize(sizeBytes))
+      }
     }
 
     if (liveJocSummary != null && liveJocSummary.isEac3Stream) {
       HorizontalDivider(color = StudioHairline)
       Text(
-        text = "Live JOC Mode: ${if (jocEnabled) liveJocSummary.modeLabel else "5.1 Core Only (disabled)"}",
+        text = "Modo JOC en vivo: ${if (jocEnabled) liveJocSummary.modeLabel else "Solo núcleo 5.1 (desactivado)"}",
         style = MaterialTheme.typography.labelMedium,
         color = if (jocEnabled) ObjectAmber else StudioInkSecondary,
       )
       Text(
-        text = "Parsed: ${liveJocSummary.framesParsed} frames · EMDF: ${liveJocSummary.emdfPackets} · OAMD: ${liveJocSummary.oamdPackets} · JOC: ${liveJocSummary.jocPackets}",
+        text = "Analizados: ${liveJocSummary.framesParsed} frames · EMDF: ${liveJocSummary.emdfPackets} · OAMD: ${liveJocSummary.oamdPackets} · JOC: ${liveJocSummary.jocPackets}",
         style = MaterialTheme.typography.labelSmall,
         color = AtmosCyan,
       )
       if (liveJocSummary.activeDynamicObjectCount > 0 || liveJocSummary.jocDeclaredObjects > 0) {
         Text(
-          text = "Active OAMD objects: ${liveJocSummary.activeDynamicObjectCount} · JOC declared: ${liveJocSummary.jocDeclaredObjects}",
+          text = "Objetos OAMD activos: ${liveJocSummary.activeDynamicObjectCount} · JOC declarados: ${liveJocSummary.jocDeclaredObjects}",
           style = MaterialTheme.typography.labelSmall,
           color = MeterGreen,
         )
       }
       Text(
-        text = "Pure-Kotlin EMDF/OAMD extraction + 7.1.4 height reconstruction runs atop FFmpeg's 5.1 core. Sample-exact JOC QMF matrix inversion requires dropping in a native libopenjoc.so.",
+        text = "La extracción EMDF/OAMD y reconstrucción de altura 7.1.4 se ejecuta en Kotlin sobre el núcleo 5.1 de FFmpeg.",
         style = MaterialTheme.typography.bodySmall,
         color = StudioInkMuted,
       )
@@ -468,15 +614,17 @@ private fun TrackStreamDetailsSheet(
     if (rep != null) {
       HorizontalDivider(color = StudioHairline)
       Text(
-        text = "Container: ${rep.containerFormat} · BSID: ${rep.bsid} · Dialnorm: ${rep.dialnormDb} dB",
+        text = "Contenedor: ${rep.containerFormat} · Códec: ${rep.codecDetected}",
         style = MaterialTheme.typography.labelSmall,
         color = StudioInkSecondary,
       )
-      Text(
-        text = "Syncframes: ${rep.syncFramesScanned} · EMDF: ${rep.emdfPacketsFound} · JOC: ${rep.jocPacketsFound} · OAMD: ${rep.oamdPacketsFound}",
-        style = MaterialTheme.typography.labelSmall,
-        color = AtmosCyan,
-      )
+      if (rep.isEac3JocDetected || rep.emdfPacketsFound > 0) {
+        Text(
+          text = "BSID: ${rep.bsid} · Dialnorm: ${rep.dialnormDb} dB · Syncframes: ${rep.syncFramesScanned} · EMDF: ${rep.emdfPacketsFound} · JOC: ${rep.jocPacketsFound} · OAMD: ${rep.oamdPacketsFound}",
+          style = MaterialTheme.typography.labelSmall,
+          color = AtmosCyan,
+        )
+      }
       Text(
         text = rep.diagnosticNotes,
         style = MaterialTheme.typography.bodySmall,
@@ -484,7 +632,7 @@ private fun TrackStreamDetailsSheet(
       )
     } else if (liveJocSummary == null || !liveJocSummary.isEac3Stream) {
       Text(
-        text = "Built-in OpenJOC 7.1.4 + dynamic object reference stream synthesized locally at 48 kHz.",
+        text = "Pista demo OpenJOC 7.1.4 sintetizada localmente a 48 kHz.",
         style = MaterialTheme.typography.bodySmall,
         color = StudioInkMuted,
       )
@@ -494,9 +642,44 @@ private fun TrackStreamDetailsSheet(
 }
 
 @Composable
-private fun DetailStat(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
+private fun MetadataRow(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.Top,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.bodySmall,
+      color = StudioInkMuted,
+      modifier = Modifier.padding(end = 12.dp),
+    )
+    Text(
+      text = value,
+      style = MaterialTheme.typography.bodySmall,
+      fontWeight = FontWeight.Medium,
+      color = StudioInk,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
+private fun DetailStat(label: String, value: String, color: Color) {
   Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
     Text(text = label, style = MaterialTheme.typography.labelSmall, color = StudioInkMuted)
     Text(text = value, style = MaterialTheme.typography.labelMedium, color = color)
+  }
+}
+
+private fun formatFileSize(bytes: Long): String {
+  if (bytes <= 0L) return "—"
+  val kb = bytes / 1024.0
+  val mb = kb / 1024.0
+  return when {
+    mb >= 1024.0 -> "${"%.2f".format(mb / 1024.0)} GB"
+    mb >= 1.0 -> "${"%.1f".format(mb)} MB"
+    else -> "${kb.toInt()} KB"
   }
 }
